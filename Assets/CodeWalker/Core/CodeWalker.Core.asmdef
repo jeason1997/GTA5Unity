@@ -1,0 +1,9 @@
+{
+    "name": "CodeWalker.Core",
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "SharpDX.dll",
+        "SharpDX.Mathematics.dll"
+    ],
+    "noEngineReferences": true
+}

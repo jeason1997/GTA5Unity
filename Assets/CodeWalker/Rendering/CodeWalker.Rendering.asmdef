@@ -1,0 +1,6 @@
+{
+  "name": "CodeWalker.Rendering",
+  "rootNamespace": "CodeWalker.Rendering",
+  "references": ["CodeWalker.Core"],
+  "includePlatforms": ["Editor", "WindowsStandalone64"]
+}
