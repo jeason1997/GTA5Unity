@@ -19,8 +19,36 @@ namespace CodeWalker.Rendering
 
         private VertexBufferBinding vbbinding;
 
-        public UnitQuad(Device device, bool invert = false)
+        private readonly int indexCount = 6;
+
+        public UnitQuad(Device device, bool invert = false, bool circular = false)
         {
+            if (circular)
+            {
+                const int segments = 64;
+                var vertices = new float[(segments + 1) * 6];
+                var indices = new uint[segments * 3];
+                vertices[3] = 1;
+                vertices[4] = vertices[5] = 0.5f;
+                for (int i = 0; i < segments; i++)
+                {
+                    double angle = i * Math.PI * 2 / segments;
+                    float x = (float)Math.Cos(angle), y = (float)Math.Sin(angle);
+                    int offset = (i + 1) * 6;
+                    vertices[offset] = x;
+                    vertices[offset + 1] = y;
+                    vertices[offset + 3] = 1;
+                    vertices[offset + 4] = (x + 1) * 0.5f;
+                    vertices[offset + 5] = (1 - y) * 0.5f;
+                    indices[i * 3 + 1] = (uint)(invert ? i + 1 : (i + 1) % segments + 1);
+                    indices[i * 3 + 2] = (uint)(invert ? (i + 1) % segments + 1 : i + 1);
+                }
+                VertexBuffer = Buffer.Create(device, BindFlags.VertexBuffer, vertices);
+                IndexBuffer = Buffer.Create(device, BindFlags.IndexBuffer, indices);
+                indexCount = indices.Length;
+                vbbinding = new VertexBufferBinding(VertexBuffer, 24, 0);
+                return;
+            }
             VertexBuffer = Buffer.Create(device, BindFlags.VertexBuffer, new[]
             {
                 //position (x4), texture (x2)
@@ -55,14 +83,14 @@ namespace CodeWalker.Rendering
             context.InputAssembler.PrimitiveTopology = PrimitiveTopology.TriangleList;
             context.InputAssembler.SetVertexBuffers(0, vbbinding);
             context.InputAssembler.SetIndexBuffer(IndexBuffer, Format.R32_UInt, 0);
-            context.DrawIndexed(6, 0, 0);
+            context.DrawIndexed(indexCount, 0, 0);
         }
         public void DrawInstanced(DeviceContext context, int instcount)
         {
             context.InputAssembler.PrimitiveTopology = PrimitiveTopology.TriangleList;
             context.InputAssembler.SetVertexBuffers(0, vbbinding);
             context.InputAssembler.SetIndexBuffer(IndexBuffer, Format.R32_UInt, 0);
-            context.DrawIndexedInstanced(6, instcount, 0, 0, 0);
+            context.DrawIndexedInstanced(indexCount, instcount, 0, 0, 0);
         }
 
         public void Dispose()

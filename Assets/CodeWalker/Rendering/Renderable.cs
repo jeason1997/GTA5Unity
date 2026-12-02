@@ -110,7 +110,7 @@ namespace CodeWalker.Rendering
             int totmodels = (hd?.Length ?? 0) + (med?.Length ?? 0) + (low?.Length ?? 0) + (vlow?.Length ?? 0);
             int curmodel = hd?.Length ?? 0;
             AllModels = new RenderableModel[totmodels];
-            HDModels = new RenderableModel[hd.Length];
+            HDModels = new RenderableModel[hd?.Length ?? 0];
             if (hd != null)
             {
                 for (int i = 0; i < hd.Length; i++)

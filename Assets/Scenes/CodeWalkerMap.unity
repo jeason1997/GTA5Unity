@@ -61,7 +61,7 @@ Camera:
   m_TargetDisplay: 0
   m_TargetEye: 3
   m_HDR: 0
-  m_AllowMSAA: 0
+  m_AllowMSAA: 1
   m_AllowDynamicResolution: 0
   m_OcclusionCulling: 0
 --- !u!114 &103
@@ -78,6 +78,7 @@ MonoBehaviour:
   m_EditorClassIdentifier:
   gameDirectory: F:/SteamLibrary/steamapps/common/Grand Theft Auto V Enhanced
   frameShader: {fileID: 4800000, guid: 3f83996d7def43eab10694184bc6b59f, type: 3}
+  unityWorldRendering: 1
 --- !u!1660057539 &9223372036854775807
 SceneRoots:
   m_ObjectHideFlags: 0

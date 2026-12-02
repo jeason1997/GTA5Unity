@@ -141,7 +141,7 @@ namespace CodeWalker.World
             for (int i = 0; i < CloudHatFrags.Length; i++)
             {
                 CloudHatFrag f = CloudHatFrags[i];
-                if (f.Name == name)
+                if (string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase))
                 {
                     return f;
                 }

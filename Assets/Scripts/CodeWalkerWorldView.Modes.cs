@@ -127,14 +127,21 @@ ufo
         if (mode == ViewMode.Model)
         {
             worldViewPosition = transform.position;
+            worldViewRotation = transform.rotation;
+            framedModel = null;
             transform.position = Vector3.zero;
             if (selectedEntity != null) modelName = selectedEntity.Name;
         }
         else if (viewMode == ViewMode.Model)
+        {
             transform.position = worldViewPosition;
+            if (unityWorldRendering) transform.rotation = worldViewRotation;
+        }
         selectedEntity = null;
         viewMode = mode;
     }
+
+    private Quaternion worldViewRotation;
 
     private void DrawYmapsTab()
     {
@@ -189,21 +196,25 @@ ufo
         }
         else
         {
-            foreach (string line in ymapNames.Split('\n'))
-            {
-                string name = line.Trim();
-                if (name.Length == 0) continue;
-                uint hash = JenkHash.GenHash(name);
-                var map = source.Cache.GetYmap(hash);
-                if (map == null || !map.Loaded || visibleMaps.ContainsKey(hash)) continue;
-                visibleMaps.Add(hash, map);
-                rendererWorld.RenderYmap(map);
-            }
+            LoadNamedYmaps();
+            foreach (var map in visibleMaps.Values) rendererWorld.RenderYmap(map);
         }
         if (selectRequested)
         {
             selectRequested = false;
             SelectEntityAtPointer();
+        }
+    }
+
+    private void LoadNamedYmaps()
+    {
+        foreach (string line in ymapNames.Split('\n'))
+        {
+            string name = line.Trim();
+            if (name.Length == 0) continue;
+            uint hash = JenkHash.GenHash(name);
+            var map = source.Cache.GetYmap(hash);
+            if (map != null && map.Loaded && !visibleMaps.ContainsKey(hash)) visibleMaps.Add(hash, map);
         }
     }
 

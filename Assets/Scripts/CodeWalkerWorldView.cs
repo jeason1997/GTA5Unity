@@ -25,6 +25,8 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
     private MapRenderer rendererWorld;
     private GtaWorldSource source;
     private Material presentation;
+    private Material unityToneMapping;
+    private bool unityHdr = true;
     private Task loader;
     private Task graphicsLoader;
     private CancellationTokenSource cancellation;
@@ -34,11 +36,13 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
     private volatile string lastArchiveWarning;
     private Action pendingWorldReload;
     private bool reportedFailure;
+    [SerializeField] private bool unityWorldRendering;
 
     public int FramesPresented { get; private set; }
     public int GeometryCount => rendererWorld?.shaders?.RenderedGeometries ?? 0;
     public int VisibleMapCount => visibleMaps.Count;
     public int LoadedTextures => rendererWorld?.RenderableCache.LoadedTextureCount ?? 0;
+    public bool LegacyGraphicsActive => graphics != null;
     public string Failure => failure;
 
     private void OnEnable()
@@ -53,13 +57,15 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
             PathUtil.WorkPath = PathUtil.AppPath = resourceRoot;
             source = new GtaWorldSource(gameDirectory,
                 Path.Combine(Application.persistentDataPath, "CodeWalker", "ArchiveStartup"));
-            graphics = new DXManager();
-            graphics.Init(Width, Height);
-            rendererWorld = new MapRenderer(source.Cache, graphics);
+            unityCamera = GetComponent<UnityEngine.Camera>();
+            rendererWorld = new MapRenderer(source.Cache, Width, Height);
+            var toneShader = Resources.Load<UnityEngine.Shader>("CodeWalkerNativeToneMapping");
+            if (toneShader != null && toneShader.isSupported)
+                unityToneMapping = new Material(toneShader);
             rendererWorld.camera.FollowEntity = cameraEntity;
             ResetViewState();
-            presentation = new Material(frameShader);
             cancellation = new CancellationTokenSource();
+            if (!unityWorldRendering) EnsureLegacyGraphics();
             var token = cancellation.Token;
             loader = Task.Run(() => LoadAndStream(token));
         }
@@ -79,8 +85,6 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
             LoadWorldEnvironment(Report);
             rendererWorld.SetTimeOfDay(12);
             rendererWorld.SetWeatherType("EXTRASUNNY");
-            // WorldForm runs archive I/O and RenderableCache uploads on separate content threads.
-            graphicsLoader = Task.Run(() => StreamGraphics(token));
             initialized = true;
             while (!token.IsCancellationRequested)
             {
@@ -104,6 +108,10 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
     private void QueueWorldReload(bool mods, bool dlc, string level)
     {
         if (!initialized) return;
+        StopUnityWorld();
+        ClearUnityWaterMeshes();
+        ClearUnityOverlays();
+        ClearUnityNightLights();
         initialized = false;
         selectedEntity = null;
         selectRequested = false;
@@ -138,6 +146,17 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
         catch (Exception error) { failure = error.ToString(); }
     }
 
+    private void EnsureLegacyGraphics()
+    {
+        if (graphics != null) return;
+        graphics = new DXManager();
+        graphics.Init(Width, Height);
+        rendererWorld.AttachGraphics(graphics);
+        presentation = new Material(frameShader);
+        var token = cancellation.Token;
+        graphicsLoader = Task.Run(() => StreamGraphics(token));
+    }
+
     private static DxVector ToGame(Vector3 value) => new(value.x, value.z, value.y);
 
     private void LateUpdate()
@@ -152,6 +171,9 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
         try
         {
             ReadViewerInput();
+            rendererWorld.NativeHdr = unityWorldRendering && unityHdr && unityToneMapping != null;
+            unityCamera.allowHDR = rendererWorld.NativeHdr;
+            unityCamera.allowMSAA = unityWorldRendering;
             // CodeWalker's camera follows an entity in GTA's Z-up world. The Unity scene
             // camera supplies its pose so moving it changes visibility and original LOD selection.
             cameraEntity.Position = ToGame(transform.position);
@@ -161,9 +183,19 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
             source.Cache.BeginFrame();
             var elapsed = Time.unscaledDeltaTime;
             source.Space.Update(elapsed);
-            int mouseX = selectRequested ? Mathf.RoundToInt((selectionPoint.x + 1) * Width / 2) : Width / 2;
+            int viewWidth = unityWorldRendering ? Mathf.Max(1, Mathf.RoundToInt(Height * unityCamera.aspect)) : Width;
+            if (rendererWorld.camera.Width != viewWidth || rendererWorld.camera.Height != Height)
+                rendererWorld.camera.OnWindowResize(viewWidth, Height);
+            int mouseX = selectRequested ? Mathf.RoundToInt((selectionPoint.x + 1) * viewWidth / 2) : viewWidth / 2;
             int mouseY = selectRequested ? Mathf.RoundToInt((1 - selectionPoint.y) * Height / 2) : Height / 2;
             rendererWorld.Update(elapsed, mouseX, mouseY);
+            if (unityWorldRendering)
+            {
+                DrawUnityWorld();
+                return;
+            }
+            StopUnityWorld();
+            EnsureLegacyGraphics();
             var context = graphics.context;
             graphics.SetDefaultRenderTarget(context);
             rendererWorld.BeginRender(context);
@@ -183,7 +215,12 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
 
     private void OnRenderImage(RenderTexture sourceImage, RenderTexture destination)
     {
-        if (FramesPresented == 0 || presentation == null)
+        if (unityWorldRendering && rendererWorld?.NativeHdr == true)
+        {
+            PresentUnityHdr(sourceImage, destination);
+            return;
+        }
+        if (unityWorldRendering || FramesPresented == 0 || presentation == null)
         {
             Graphics.Blit(sourceImage, destination);
             return;
@@ -191,6 +228,33 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
         float ratio = ((float)sourceImage.width / sourceImage.height) / ((float)Width / Height);
         presentation.SetVector("_UvScale", new Vector4(Mathf.Max(1, ratio), Mathf.Max(1, 1 / ratio), 0, 0));
         Graphics.Blit(graphics.OutputTexture, destination, presentation);
+    }
+
+    private void PresentUnityHdr(RenderTexture sourceImage, RenderTexture destination)
+    {
+        var descriptor = new RenderTextureDescriptor(128, 128, RenderTextureFormat.ARGBHalf, 0)
+        {
+            useMipMap = true,
+            autoGenerateMips = false,
+            sRGB = false
+        };
+        var luminance = RenderTexture.GetTemporary(descriptor);
+        var display = RenderTexture.GetTemporary(sourceImage.width, sourceImage.height, 0, RenderTextureFormat.ARGB32);
+        try
+        {
+            Graphics.Blit(sourceImage, luminance, unityToneMapping, 0);
+            luminance.GenerateMips();
+            unityToneMapping.SetTexture("_Luminance", luminance);
+            display.filterMode = FilterMode.Bilinear;
+            display.wrapMode = TextureWrapMode.Clamp;
+            Graphics.Blit(sourceImage, display, unityToneMapping, 2);
+            Graphics.Blit(display, destination, unityToneMapping, 1);
+        }
+        finally
+        {
+            RenderTexture.ReleaseTemporary(luminance);
+            RenderTexture.ReleaseTemporary(display);
+        }
     }
 
     private void OnGUI()
@@ -203,6 +267,7 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
 
     private void OnDisable()
     {
+        DisposeUnityWorld();
         cancellation?.Cancel();
         loader?.GetAwaiter().GetResult();
         graphicsLoader?.GetAwaiter().GetResult();
@@ -219,6 +284,7 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
         cancellation = null;
         pendingWorldReload = null;
         if (presentation != null) Destroy(presentation);
+        if (unityToneMapping != null) Destroy(unityToneMapping);
         if (viewerSkin != null) Destroy(viewerSkin);
         visibleMaps.Clear();
     }

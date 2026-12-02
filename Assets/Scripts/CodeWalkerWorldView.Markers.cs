@@ -117,8 +117,8 @@ public sealed partial class CodeWalkerWorldView
         if (clip.W <= 0) return;
         float x = clip.X / clip.W, y = clip.Y / clip.W, z = clip.Z / clip.W;
         if (Mathf.Abs(x) > 1 || Mathf.Abs(y) > 1 || z < 0 || z > 1) return;
-        float height = Mathf.Min(Screen.height, Screen.width * (Height / (float)Width));
-        float width = height * Width / Height;
+        float height = unityWorldRendering ? Screen.height : Mathf.Min(Screen.height, Screen.width * (Height / (float)Width));
+        float width = unityWorldRendering ? Screen.width : height * Width / Height;
         GUI.Label(new Rect((Screen.width + x * width) / (2 * UiScale),
             (Screen.height - y * height) / (2 * UiScale), 160, 26), "◆ " + label);
     }

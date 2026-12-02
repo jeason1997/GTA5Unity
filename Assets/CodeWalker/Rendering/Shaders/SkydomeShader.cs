@@ -158,7 +158,7 @@ namespace CodeWalker.Rendering
             sunlayout = new InputLayout(device, sunvsbytes, sundisc.GetLayout());
             skylayout = new InputLayout(device, skyvsbytes, VertexTypeGTAV.GetLayout(VertexType.PTT));
 
-            moonquad = new UnitQuad(device, true);
+            moonquad = new UnitQuad(device, true, circular: true);
             moonlayout = new InputLayout(device, moonvsbytes, moonquad.GetLayout());
 
             texsampler = new SamplerState(device, new SamplerStateDescription()

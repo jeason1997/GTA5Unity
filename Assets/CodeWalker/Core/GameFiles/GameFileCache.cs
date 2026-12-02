@@ -1,4 +1,4 @@
-﻿using SharpDX;
+using SharpDX;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -19,6 +19,7 @@ namespace CodeWalker.GameFiles
         public int MaxItemsPerLoop = 1; //to keep things flowing...
 
         private ConcurrentQueue<GameFile> requestQueue = new ConcurrentQueue<GameFile>();
+        private readonly ConcurrentQueue<GameFile> animationRequestQueue = new ConcurrentQueue<GameFile>();
 
         ////dynamic cache
         private Cache<GameFileCacheKey, GameFile> mainCache;
@@ -124,7 +125,7 @@ namespace CodeWalker.GameFiles
         {
             get
             {
-                return requestQueue.Count;
+                return requestQueue.Count + animationRequestQueue.Count;
             }
         }
         public int ItemCount
@@ -165,8 +166,8 @@ namespace CodeWalker.GameFiles
             textureLookup.Clear();
 
             GameFile queueclear;
-            while (requestQueue.TryDequeue(out queueclear))
-            { } //empty the old queue out...
+            while (requestQueue.TryDequeue(out queueclear) || animationRequestQueue.TryDequeue(out queueclear))
+                queueclear.LoadQueued = false;
         }
 
         public void Init(Action<string> updateStatus, Action<string> errorLog)
@@ -2051,10 +2052,12 @@ namespace CodeWalker.GameFiles
 
         public void TryLoadEnqueue(GameFile gf)
         {
-            if (((!gf.Loaded)) && (requestQueue.Count < 10))// && (!gf.LoadQueued)
+            lock (requestSyncRoot)
             {
-                requestQueue.Enqueue(gf);
+                var queue = gf.Type == GameFileType.Ycd ? animationRequestQueue : requestQueue;
+                if (gf.Loaded || gf.LoadQueued || queue.Count >= 10) return;
                 gf.LoadQueued = true;
+                queue.Enqueue(gf);
             }
         }
 
@@ -2508,81 +2511,89 @@ namespace CodeWalker.GameFiles
 
             int itemcount = 0;
 
-            while (itemcount < MaxItemsPerLoop && requestQueue.TryDequeue(out req))
+            while (itemcount < MaxItemsPerLoop &&
+                (animationRequestQueue.TryDequeue(out req) || requestQueue.TryDequeue(out req)))
             {
-                //process content requests.
-                if (req.Loaded)
-                    continue; //it's already loaded... (somehow)
-
-                if ((req.LastUseTime - DateTime.Now).TotalSeconds > 0.5)
-                    continue; //hasn't been requested lately..! ignore, will try again later if necessary
-
-                itemcount++;
-                //if (!loadedsomething)
-                //{
-                //UpdateStatus("Loading " + req.RpfFileEntry.Name + "...");
-                //}
-
-#if !DEBUG
                 try
                 {
-#endif
+                //process content requests.
+                    if (req.Loaded)
+                        continue; //it's already loaded... (somehow)
 
-                switch (req.Type)
-                {
-                    case GameFileType.Ydr:
-                        req.Loaded = LoadFile(req as YdrFile);
-                        break;
-                    case GameFileType.Ydd:
-                        req.Loaded = LoadFile(req as YddFile);
-                        break;
-                    case GameFileType.Ytd:
-                        req.Loaded = LoadFile(req as YtdFile);
-                        //if (req.Loaded) AddTextureLookups(req as YtdFile);
-                        break;
-                    case GameFileType.Ymap:
-                        YmapFile y = req as YmapFile;
-                        req.Loaded = LoadFile(y);
-                        if (req.Loaded) y.InitYmapEntityArchetypes(this);
-                        break;
-                    case GameFileType.Yft:
-                        req.Loaded = LoadFile(req as YftFile);
-                        break;
-                    case GameFileType.Ybn:
-                        req.Loaded = LoadFile(req as YbnFile);
-                        break;
-                    case GameFileType.Ycd:
-                        req.Loaded = LoadFile(req as YcdFile);
-                        break;
-                    case GameFileType.Yed:
-                        req.Loaded = LoadFile(req as YedFile);
-                        break;
-                    case GameFileType.Ynv:
-                        req.Loaded = LoadFile(req as YnvFile);
-                        break;
-                    case GameFileType.Yld:
-                        req.Loaded = LoadFile(req as YldFile);
-                        break;
-                    default:
-                        break;
-                }
+                    if ((req.LastUseTime - DateTime.Now).TotalSeconds > 0.5)
+                        continue; //hasn't been requested lately..! ignore, will try again later if necessary
 
-                UpdateStatus((req.Loaded ? "Loaded " : "Error loading ") + req.ToString());
+                    itemcount++;
+                    //if (!loadedsomething)
+                    //{
+                    //UpdateStatus("Loading " + req.RpfFileEntry.Name + "...");
+                    //}
 
-                if (!req.Loaded)
-                {
-                    ErrorLog("Error loading " + req.ToString());
-                }
 #if !DEBUG
-                }
-                catch (Exception ex)
-                {
-                    ErrorLog($"Failed to load file {req.Name}: {ex.Message}");
-                    //TODO: try to stop subsequent attempts to load this!
-                }
+                    try
+                    {
 #endif
 
-                //loadedsomething = true;
+                    switch (req.Type)
+                    {
+                        case GameFileType.Ydr:
+                            req.Loaded = LoadFile(req as YdrFile);
+                            break;
+                        case GameFileType.Ydd:
+                            req.Loaded = LoadFile(req as YddFile);
+                            break;
+                        case GameFileType.Ytd:
+                            req.Loaded = LoadFile(req as YtdFile);
+                            //if (req.Loaded) AddTextureLookups(req as YtdFile);
+                            break;
+                        case GameFileType.Ymap:
+                            YmapFile y = req as YmapFile;
+                            req.Loaded = LoadFile(y);
+                            if (req.Loaded) y.InitYmapEntityArchetypes(this);
+                            break;
+                        case GameFileType.Yft:
+                            req.Loaded = LoadFile(req as YftFile);
+                            break;
+                        case GameFileType.Ybn:
+                            req.Loaded = LoadFile(req as YbnFile);
+                            break;
+                        case GameFileType.Ycd:
+                            req.Loaded = LoadFile(req as YcdFile);
+                            break;
+                        case GameFileType.Yed:
+                            req.Loaded = LoadFile(req as YedFile);
+                            break;
+                        case GameFileType.Ynv:
+                            req.Loaded = LoadFile(req as YnvFile);
+                            break;
+                        case GameFileType.Yld:
+                            req.Loaded = LoadFile(req as YldFile);
+                            break;
+                        default:
+                            break;
+                    }
+
+                    UpdateStatus((req.Loaded ? "Loaded " : "Error loading ") + req.ToString());
+
+                    if (!req.Loaded)
+                    {
+                        ErrorLog("Error loading " + req.ToString());
+                    }
+#if !DEBUG
+                    }
+                    catch (Exception ex)
+                    {
+                        ErrorLog($"Failed to load file {req.Name}: {ex.Message}");
+                        //TODO: try to stop subsequent attempts to load this!
+                    }
+#endif
+
+                    //loadedsomething = true;
+                }
+                finally
+                {
+                    req.LoadQueued = false;
+                }
             }
 
             //whether or not we need another content thread loop

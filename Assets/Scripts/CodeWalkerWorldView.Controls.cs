@@ -92,8 +92,8 @@ public sealed partial class CodeWalkerWorldView
         if (!Input.GetMouseButton(1)) rightDrag = false;
         if (inView && Input.GetMouseButtonDown(1) && mouseSelect)
         {
-            float height = Mathf.Min(Screen.height, Screen.width * (Height / (float)Width));
-            float width = height * Width / Height;
+            float height = unityWorldRendering ? Screen.height : Mathf.Min(Screen.height, Screen.width * (Height / (float)Width));
+            float width = unityWorldRendering ? Screen.width : height * Width / Height;
             selectionPoint = new Vector2((2 * point.x - Screen.width) / width,
                 (Screen.height - 2 * point.y) / height);
             selectRequested = Mathf.Abs(selectionPoint.x) <= 1 && Mathf.Abs(selectionPoint.y) <= 1;
@@ -104,8 +104,8 @@ public sealed partial class CodeWalkerWorldView
         if (overMenu) return;
         // The legacy mouse axes have sensitivity 0.1. Restore pixel-sized relative counts
         // and invert Unity's upward Y to match WinForms' downward Y before MouseRotate.
-        int dx = mouseDown ? 0 : Mathf.RoundToInt(Input.GetAxisRaw("Mouse X") * 10);
-        int dy = mouseDown ? 0 : Mathf.RoundToInt(Input.GetAxisRaw("Mouse Y") * (invertMouse ? 10 : -10));
+        float dx = mouseDown ? 0 : Input.GetAxisRaw("Mouse X") * 10;
+        float dy = mouseDown ? 0 : Input.GetAxisRaw("Mouse Y") * (invertMouse ? 10 : -10);
         bool slow = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
         float zoom = inView ? Input.mouseScrollDelta.y : 0;
         if (!slow && Input.GetKeyDown(KeyCode.Z)) zoom++;
@@ -120,7 +120,7 @@ public sealed partial class CodeWalkerWorldView
         (Input.GetKey(positive) ? 1 : 0) - (Input.GetKey(negative) ? 1 : 0);
 
     private void MoveCamera(int x, int y, int z, bool fast, bool slow, float wheel,
-        bool rotate, bool sun, int dx, int dy, float elapsed)
+        bool rotate, bool sun, float dx, float dy, float elapsed)
     {
         var camera = rendererWorld.camera;
         if (wheel != 0) camera.MouseZoom(wheel > 0 ? 120 : -120);
@@ -140,7 +140,7 @@ public sealed partial class CodeWalkerWorldView
         transform.position += new Vector3(offset.X, offset.Z, offset.Y);
     }
 
-    private void RotateCamera(int dx, int dy)
+    private void RotateCamera(float dx, float dy)
     {
         // GTA is Z-up, mapped to Unity's world Y. Derive heading and pitch
         // separately and rebuild the pose with a level horizon.
@@ -155,7 +155,7 @@ public sealed partial class CodeWalkerWorldView
         transform.rotation = Quaternion.LookRotation(direction, Vector3.up);
     }
 
-    private void DragSun(int dx, int dy)
+    private void DragSun(float dx, float dy)
     {
         if (rendererWorld.controllightdir)
         {
@@ -205,7 +205,9 @@ public sealed partial class CodeWalkerWorldView
         if (showToolbar) DrawToolbar();
         int minutes = (int)(world.timeofday * 60);
         if (statusBar)
-            GUI.Label(new Rect(10, Screen.height / UiScale - 24, width - 20, 24), world.GetStatusText());
+            GUI.Label(new Rect(10, Screen.height / UiScale - 24, width - 20, 24), unityWorldRendering
+                ? $"Unity | {VisibleMapCount} YMAPs | {UnityWorldDrawCount} mesh draws | {UnityWaterDrawCount} water quads"
+                : world.GetStatusText());
         if (menu == Menu.None) return;
         var previousColor = GUI.color;
         GUI.color = new Color(0.075f, 0.10f, 0.13f, 0.96f);
@@ -316,18 +318,24 @@ public sealed partial class CodeWalkerWorldView
         else if (menu == Menu.Render)
         {
             var shaders = world.shaders;
-            shaders.wireframe = GUILayout.Toggle(shaders.wireframe, "Wireframe");
-            shaders.AnisotropicFiltering = GUILayout.Toggle(shaders.AnisotropicFiltering, "Anisotropic filtering");
+            if (shaders != null && !unityWorldRendering)
+            {
+                shaders.wireframe = GUILayout.Toggle(shaders.wireframe, "Wireframe");
+                shaders.AnisotropicFiltering = GUILayout.Toggle(shaders.AnisotropicFiltering, "Anisotropic filtering");
+                DrawRenderMode(shaders);
+            }
             world.renderhdtextures = GUILayout.Toggle(world.renderhdtextures, "HD textures");
             world.renderproxies = GUILayout.Toggle(world.renderproxies, "Show proxies");
             world.waitforchildrentoload = GUILayout.Toggle(world.waitforchildrentoload, "Wait for children to load");
-            DrawRenderMode(shaders);
             DrawClipPlanes(world.camera);
         }
         else if (menu == Menu.Helpers)
         {
             showPaths = GUILayout.Toggle(showPaths, "Show paths");
-            world.shaders.PathsDepthClip = GUILayout.Toggle(world.shaders.PathsDepthClip, "Paths depth clip");
+            if (world.shaders != null && !unityWorldRendering)
+                world.shaders.PathsDepthClip = GUILayout.Toggle(world.shaders.PathsDepthClip, "Paths depth clip");
+            else if (unityWorldRendering)
+                unityPathsDepthClip = GUILayout.Toggle(unityPathsDepthClip, "Paths depth clip");
             showNavMeshes = GUILayout.Toggle(showNavMeshes, "Show nav meshes");
             world.renderskeletons = GUILayout.Toggle(world.renderskeletons, "Show skeletons");
             showSelectionBounds = GUILayout.Toggle(showSelectionBounds, "Show selection bounds");
@@ -341,9 +349,17 @@ public sealed partial class CodeWalkerWorldView
         else
         {
             var shaders = world.shaders;
-            shaders.shadows = GUILayout.Toggle(shaders.shadows, "Shadows");
-            shaders.deferred = GUILayout.Toggle(shaders.deferred, "Deferred shading");
-            shaders.hdr = GUILayout.Toggle(shaders.hdr, "HDR rendering");
+            if (shaders != null && !unityWorldRendering)
+            {
+                shaders.shadows = GUILayout.Toggle(shaders.shadows, "Shadows");
+                shaders.deferred = GUILayout.Toggle(shaders.deferred, "Deferred shading");
+                shaders.hdr = GUILayout.Toggle(shaders.hdr, "HDR rendering");
+            }
+            else if (unityWorldRendering)
+            {
+                unityShadows = GUILayout.Toggle(unityShadows, "Shadows");
+                unityHdr = GUILayout.Toggle(unityHdr, "HDR rendering");
+            }
             world.renderskydome = GUILayout.Toggle(world.renderskydome, "Skydome");
             world.renderlights = GUILayout.Toggle(world.renderlights, "HD lights");
             world.renderlodlights = GUILayout.Toggle(world.renderlodlights, "LOD lights");

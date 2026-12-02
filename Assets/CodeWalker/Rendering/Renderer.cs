@@ -17,7 +17,7 @@ namespace CodeWalker.Rendering
         private RenderableCache renderableCache;
         public RenderableCache RenderableCache { get { return renderableCache; } }
 
-        private readonly DXManager dxman;
+        private DXManager dxman;
         public DXManager DXMan { get { return dxman; } }
         private Device currentdevice;
         public Device Device { get { return currentdevice; } }
@@ -167,12 +167,24 @@ namespace CodeWalker.Rendering
 
 
 
-        public Renderer(GameFileCache cache, DXManager dx)
+        public ShaderGlobalLights WorldLights => globalLights;
+
+        public bool NativeHdr { get; set; }
+        public Vector4 CurrentWindVector => currentWindVec;
+        public double CurrentAnimationTime => currentRealTime;
+        public double? FixedAnimationTime { get; set; }
+
+        public Renderer(GameFileCache cache, int width, int height)
         {
             gameFileCache = cache ?? throw new ArgumentNullException(nameof(cache));
-            dxman = dx ?? throw new ArgumentNullException(nameof(dx));
             renderableCache = new RenderableCache();
             camera = new Camera(RenderSettings.CameraSmoothing, RenderSettings.CameraSensitivity, RenderSettings.CameraFieldOfView);
+            camera.OnWindowResize(width, height);
+        }
+
+        public void AttachGraphics(DXManager dx)
+        {
+            dxman = dx ?? throw new ArgumentNullException(nameof(dx));
             var buffer = dx.backbuffer.Description;
             DeviceCreated(dx.device, buffer.Width, buffer.Height);
         }
@@ -196,6 +208,7 @@ namespace CodeWalker.Rendering
 
         public void DeviceDestroyed()
         {
+            if (shaders == null) return;
             renderableCache.OnDeviceDestroyed();
 
             markerquad.Dispose();
@@ -235,7 +248,7 @@ namespace CodeWalker.Rendering
                 fcelapsed -= 0.5f;
             }
             if (elapsed > 0.1f) elapsed = 0.1f;
-            currentRealTime += elapsed;
+            currentRealTime = FixedAnimationTime ?? (currentRealTime + elapsed);
             currentElapsedTime = elapsed;
 
 
@@ -457,7 +470,7 @@ namespace CodeWalker.Rendering
             Color4 lightnaturaldowncolour = new Color4(0.0f);
             Color4 lightartificialupcolour = new Color4(0.0f);
             Color4 lightartificialdowncolour = new Color4(0.0f);
-            bool hdr = (shaders != null) ? shaders.hdr : false;
+            bool hdr = NativeHdr || ((shaders != null) && shaders.hdr);
             float hdrint = 1.0f;
             Vector3 sundir = Vector3.Up;
             Vector3 moondir = Vector3.Down;
@@ -596,7 +609,7 @@ namespace CodeWalker.Rendering
         {
             //wind still needs a lot of work.
             //currently just feed the wind vector with small oscillations...
-            currentWindTime += elapsed;
+            currentWindTime = (float)(FixedAnimationTime ?? (currentWindTime + elapsed));
             if (currentWindTime >= 200.0f) currentWindTime -= 200.0f;
 
             float dirval = (float)(currentWindTime * 0.01 * Math.PI);
@@ -1647,8 +1660,11 @@ namespace CodeWalker.Rendering
 
         }
 
+        public int CloudDrawCount { get; private set; }
+
         private void RenderClouds()
         {
+            CloudDrawCount = 0;
             if (MapViewEnabled) return;
             if (!renderclouds) return;
             if (!renderskydome) return;
@@ -1671,22 +1687,22 @@ namespace CodeWalker.Rendering
 
             if (!string.IsNullOrEmpty(individualcloudfrag))
             {
-                //render one cloud fragment.
-
                 CloudHatFrag frag = clouds.HatManager.FindFrag(individualcloudfrag);
-                if (frag == null) return;
+                if (frag?.Layers == null) return;
 
                 for (int i = 0; i < frag.Layers.Length; i++)
                 {
                     CloudHatFragLayer layer = frag.Layers[i];
-                    uint dhash = JenkHash.GenHash(layer.Filename.ToLowerInvariant());
+                    if (string.IsNullOrEmpty(layer.Filename)) continue;
+                    uint dhash = JenkHash.GenHash(System.IO.Path.GetFileNameWithoutExtension(layer.Filename).ToLowerInvariant());
                     Archetype arch = gameFileCache.GetArchetype(dhash);
-                    if (arch == null)
-                    { continue; }
 
                     if (Math.Max(camera.Position.Z, 0.0f) < layer.HeightTigger) continue;
 
-                    var drw = gameFileCache.TryGetDrawable(arch);
+                    var drw = arch != null ? gameFileCache.TryGetDrawable(arch) : gameFileCache.GetYdr(dhash)?.Drawable;
+                    if (drw == null && arch == null && gameFileCache.GetYdd(dhash)?.Dict is { } dict)
+                        foreach (var candidate in dict.Values) { drw = candidate; break; }
+                    if (drw == null) continue;
                     var rnd = TryGetRenderable(arch, drw);
 
                     if ((rnd == null) || (rnd.IsLoaded == false) || (rnd.AllTexturesLoaded == false))
@@ -1697,10 +1713,10 @@ namespace CodeWalker.Rendering
                     rinst.Position = frag.Position;// Vector3.Zero;
                     rinst.CamRel = Vector3.Zero;// - camera.Position;
                     rinst.Distance = rinst.CamRel.Length();
-                    rinst.BBMin = arch.BBMin;
-                    rinst.BBMax = arch.BBMax;
+                    rinst.BBMin = arch?.BBMin ?? drw.BoundingBoxMin;
+                    rinst.BBMax = arch?.BBMax ?? drw.BoundingBoxMax;
                     rinst.BSCenter = frag.Position;
-                    rinst.Radius = arch.BSRadius;
+                    rinst.Radius = arch?.BSRadius ?? drw.BoundingSphereRadius;
                     rinst.Orientation = Quaternion.Identity;
                     rinst.Scale = frag.Scale;// Vector3.One;
                     rinst.TintPaletteIndex = 0;
@@ -1727,6 +1743,7 @@ namespace CodeWalker.Rendering
                             shader.SetGeomVars(context, geom);
 
                             geom.Render(context);
+                            CloudDrawCount++;
                         }
                     }
 
@@ -1834,6 +1851,22 @@ namespace CodeWalker.Rendering
 
 
 
+        public IReadOnlyList<YmapEntityDef> UpdateWorldLod(Dictionary<MetaHash, YmapFile> visibleMaps)
+        {
+            LodManager.MaxLOD = renderworldMaxLOD;
+            LodManager.LodDistMult = renderworldDetailDistMult;
+            LodManager.MapViewEnabled = MapViewEnabled;
+            LodManager.MapViewDist = camera.OrthographicSize / MapViewDetail;
+            LodManager.ShowScriptedYmaps = ShowScriptedYmaps;
+            LodManager.LODLightsEnabled = renderlodlights;
+            LodManager.HDLightsEnabled = renderlights;
+            LodManager.Update(visibleMaps, camera, currentElapsedTime);
+            if (shaders != null)
+                foreach (var lights in LodManager.UpdateLodLights)
+                    renderableCache.InvalidateImmediate(lights);
+            return LodManager.VisibleLeaves;
+        }
+
         public void RenderWorld(Dictionary<MetaHash, YmapFile> renderworldVisibleYmapDict, IEnumerable<Entity> spaceEnts)
         {
             renderworldentities.Clear();
@@ -1852,22 +1885,7 @@ namespace CodeWalker.Rendering
             RenderWorldAdjustMapViewCamera();
 
 
-            LodManager.MaxLOD = renderworldMaxLOD;
-            LodManager.LodDistMult = renderworldDetailDistMult;
-            LodManager.MapViewEnabled = MapViewEnabled;
-            LodManager.MapViewDist = camera.OrthographicSize / MapViewDetail;
-            LodManager.ShowScriptedYmaps = ShowScriptedYmaps;
-            LodManager.LODLightsEnabled = renderlodlights;
-            LodManager.HDLightsEnabled = renderlights;
-            LodManager.Update(renderworldVisibleYmapDict, camera, currentElapsedTime);
-
-            foreach (var updatelodlights in LodManager.UpdateLodLights)
-            {
-                renderableCache.InvalidateImmediate(updatelodlights);
-            }
-
-
-            var ents = LodManager.VisibleLeaves;
+            var ents = UpdateWorldLod(renderworldVisibleYmapDict);
 
             for (int i = 0; i < ents.Count; i++)
             {
@@ -2400,7 +2418,7 @@ namespace CodeWalker.Rendering
 
 
 
-        private bool RenderIsEntityFinalRender(YmapEntityDef ent)
+        public bool RenderIsEntityFinalRender(YmapEntityDef ent)
         {
             var arch = ent.Archetype;
             if (arch == null) return false;
