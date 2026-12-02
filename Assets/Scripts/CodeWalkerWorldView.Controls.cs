@@ -193,6 +193,17 @@ public sealed partial class CodeWalkerWorldView
         }
     }
 
+    private string FormatLightingReadout()
+    {
+        var world = rendererWorld;
+        int minutes = Mathf.FloorToInt(Mathf.Repeat(world.timeofday, 24) * 60);
+        string time = $"{minutes / 60:00}:{minutes % 60:00}";
+        if (!world.controllightdir) return $"Time of day  {time}";
+        float yaw = Mathf.Repeat(world.lightdirx * Mathf.Rad2Deg, 360);
+        float pitch = world.lightdiry * Mathf.Rad2Deg;
+        return $"Manual light  {yaw:0.0}° / {pitch:0.0}°   Timecycle {time}";
+    }
+
     private void DrawScaledTools()
     {
         var world = rendererWorld;
@@ -205,9 +216,13 @@ public sealed partial class CodeWalkerWorldView
         if (showToolbar) DrawToolbar();
         int minutes = (int)(world.timeofday * 60);
         if (statusBar)
-            GUI.Label(new Rect(10, Screen.height / UiScale - 24, width - 20, 24), unityWorldRendering
+        {
+            string renderStatus = unityWorldRendering
                 ? $"Unity | {VisibleMapCount} YMAPs | {UnityWorldDrawCount} mesh draws | {UnityWaterDrawCount} water quads"
-                : world.GetStatusText());
+                : world.GetStatusText();
+            GUI.Label(new Rect(10, Screen.height / UiScale - 24, width - 20, 24),
+                $"{FormatLightingReadout()} | {renderStatus}");
+        }
         if (menu == Menu.None) return;
         var previousColor = GUI.color;
         GUI.color = new Color(0.075f, 0.10f, 0.13f, 0.96f);

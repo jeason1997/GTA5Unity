@@ -47,6 +47,17 @@ public static partial class StageOneEditorCheck
     public static void StartNative() => Start(true);
 
     public static void StartNativeSky() => Start(true, true);
+    public static void StartRoadSampling()
+    {
+        Start(true, parity: true);
+        SessionState.SetBool("GTA5Unity.EditorCheck.RoadSampling", true);
+    }
+
+    public static void StartLegacyRoadSampling()
+    {
+        Start(false, parity: true);
+        SessionState.SetBool("GTA5Unity.EditorCheck.RoadSampling", true);
+    }
     public static void StartLegacySky() => Start(false, true);
     public static void StartRendererSwitch()
     {
@@ -101,6 +112,7 @@ public static partial class StageOneEditorCheck
         SessionState.SetBool(Native, native);
         SessionState.SetBool(NativeSky, sky);
         SessionState.SetBool(VisualParity, parity);
+        SessionState.SetBool("GTA5Unity.EditorCheck.RoadSampling", false);
         SessionState.SetBool(PierCheck, false);
         SessionState.SetBool(PanCheck, false);
         SessionState.SetBool(RendererSwitchCheck, false);
@@ -132,6 +144,11 @@ public static partial class StageOneEditorCheck
             bool native = SessionState.GetBool(Native, false);
             if (SessionState.GetBool(VisualParity, false))
             {
+                if (SessionState.GetBool("GTA5Unity.EditorCheck.RoadSampling", false))
+                {
+                    CheckRoadSampling(viewer);
+                    return;
+                }
                 if (SessionState.GetBool(ColdLegacyRendererSwitchCheck, false))
                 {
                     CheckColdLegacyRendererSwitch(viewer);
@@ -781,9 +798,9 @@ public static partial class StageOneEditorCheck
         type.GetField("selectRequested", ViewerMembers).SetValue(viewer, true);
     }
 
-    private static Color32[] Capture(Camera camera, string name, string directory = "Builds/Verification")
+    private static Color32[] Capture(Camera camera, string name, string directory = "Builds/Verification",
+        int width = 960, int height = 540)
     {
-        const int width = 960, height = 540;
         var previousActive = RenderTexture.active;
         var previousTarget = camera.targetTexture;
         int samples = camera.allowMSAA ? 4 : 1;

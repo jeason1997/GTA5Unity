@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using CodeWalker.GameFiles;
 using UnityEditor;
@@ -44,11 +45,22 @@ public static partial class StageOneEditorCheck
     private static int parityViewIndex;
     private static double parityStarted;
     private static int parityInitialFrames;
+    private static readonly bool ExtendedRoadSampling = Array.IndexOf(Environment.GetCommandLineArgs(), "-roadExtended") >= 0;
+    private static readonly bool CoastRoadSampling = Array.IndexOf(Environment.GetCommandLineArgs(), "-coast0657") >= 0;
+    private static readonly Vector3 RoadPosition = new(-307.56f, 177.82f, -1159.84f);
+    private static readonly Quaternion RoadRotation = Quaternion.LookRotation(new Vector3(0.20347f, -0.28157f, -0.93772f));
+    private static readonly ParityView[] RoadNeighborhoods =
+    {
+        new("Intersection", new Vector3(-210, 125, -1330), Quaternion.Euler(27, 208, 0), 7.8f),
+        new("Overpass", new Vector3(-165, 103, -1370), Quaternion.Euler(23, 154, 0), 7.8f)
+    };
     private static Color32[] pierFirstFrame;
     private static int pierDayPhase;
     private static readonly List<double> panFrameIntervals = new();
+    private static readonly bool SettledPan = Array.IndexOf(Environment.GetCommandLineArgs(), "-settledShadowPan") >= 0;
     private static double panStart, lastPanFrame;
     private static int panFrame;
+    private static long panWorldDraws, panShadowDraws;
     private static int switchPhase;
     private static int switchFrame;
     private static int switchView;
@@ -59,6 +71,83 @@ public static partial class StageOneEditorCheck
 
     public static void StartNativeParity() => Start(true, parity: true);
     public static void StartLegacyParity() => Start(false, parity: true);
+
+    private static void CheckRoadSampling(CodeWalkerWorldView viewer)
+    {
+        if (viewer.FramesPresented == 0) return;
+        var camera = Camera.main;
+        var viewerType = typeof(CodeWalkerWorldView);
+        var renderer = (CodeWalker.Rendering.Renderer)viewerType.GetField("rendererWorld", ViewerMembers).GetValue(viewer);
+        if (parityStarted == 0)
+        {
+            camera.aspect = 16f / 9f;
+            camera.transform.SetPositionAndRotation(
+                CoastRoadSampling ? new Vector3(-350, 203, -1144) : RoadPosition,
+                CoastRoadSampling ? Quaternion.Euler(25.5f, 205.5f, 0) : RoadRotation);
+            renderer.timerunning = false;
+            renderer.SetTimeOfDay(CoastRoadSampling ? 6 + 57 / 60f : 7 + 48 / 60f);
+            renderer.FixedAnimationTime = 1;
+            parityInitialFrames = viewer.FramesPresented;
+            parityStarted = EditorApplication.timeSinceStartup;
+            return;
+        }
+        bool legacy = viewer.LegacyGraphicsActive;
+        int neighborhood = parityViewIndex - 1;
+        bool noShadows = !legacy && parityViewIndex == (ExtendedRoadSampling ? RoadNeighborhoods.Length + 1 : 1);
+        int wait = noShadows ? 3 : ExtendedRoadSampling || CoastRoadSampling ? 30 : 14;
+        if (EditorApplication.timeSinceStartup - parityStarted < wait ||
+            (ExtendedRoadSampling && !noShadows && viewer.FramesPresented - parityInitialFrames < 180)) return;
+        string backend = legacy ? "Legacy" : "Native";
+        string view = noShadows ? "-NoShadows" : parityViewIndex == 0 ? "" : "-" + RoadNeighborhoods[neighborhood].Name;
+        string time = CoastRoadSampling ? "-0657" : "-0748";
+        Capture(camera, backend + time + view, "Builds/Verification/RoadSampling", 1920, 1080);
+        Debug.Log($"ROAD_CAPTURE {backend}{view}: weather {renderer.weather.CurrentWeatherType?.Name}, " +
+            $"draws {viewer.UnityWorldDrawCount}, textured {viewer.UnityTexturedDrawCount}, shadows {viewer.UnityShadowDrawCount}, " +
+            $"settling frames {viewer.FramesPresented - parityInitialFrames}");
+        if (ExtendedRoadSampling && !noShadows && parityViewIndex < RoadNeighborhoods.Length)
+        {
+            var next = RoadNeighborhoods[parityViewIndex++];
+            camera.transform.SetPositionAndRotation(next.Position, next.Rotation);
+            parityInitialFrames = viewer.FramesPresented;
+            parityStarted = EditorApplication.timeSinceStartup;
+            return;
+        }
+        if (legacy)
+        {
+            Stop(0);
+            return;
+        }
+        if (noShadows)
+        {
+            if (CoastRoadSampling)
+            {
+                Stop(0);
+                return;
+            }
+            var readout = viewerType.GetMethod("FormatLightingReadout", ViewerMembers);
+            var dragSun = viewerType.GetMethod("DragSun", ViewerMembers);
+            renderer.controllightdir = false;
+            renderer.controltimeofday = true;
+            renderer.SetTimeOfDay(7 + 18 / 60f);
+            dragSun.Invoke(viewer, new object[] { 15f, 0f });
+            var timeText = (string)readout.Invoke(viewer, null);
+            renderer.controllightdir = true;
+            var manualText = (string)readout.Invoke(viewer, null);
+            if (!timeText.Contains("07:48") || !manualText.Contains("Manual light") || !manualText.Contains("07:48"))
+                throw new InvalidDataException("The time readout did not follow a simulated sun drag.");
+            Debug.Log($"ROAD_TIME_READOUT {timeText} | {manualText}");
+            Stop(0);
+            return;
+        }
+        if (ExtendedRoadSampling)
+        {
+            camera.transform.SetPositionAndRotation(RoadPosition, RoadRotation);
+            parityInitialFrames = viewer.FramesPresented;
+        }
+        viewerType.GetField("unityShadows", ViewerMembers).SetValue(viewer, false);
+        parityViewIndex++;
+        parityStarted = EditorApplication.timeSinceStartup + (ExtendedRoadSampling ? 17 : 0);
+    }
 
     private static void CheckColdLegacyRendererSwitch(CodeWalkerWorldView viewer)
     {
@@ -244,21 +333,47 @@ public static partial class StageOneEditorCheck
         {
             Camera.main.aspect = 16f / 9f;
             Camera.main.transform.SetPositionAndRotation(ParityViews[0].Position, ParityViews[0].Rotation);
-            panStart = now + 12;
+            if (SettledPan)
+            {
+                var renderer = (CodeWalker.Rendering.Renderer)typeof(CodeWalkerWorldView)
+                    .GetField("rendererWorld", ViewerMembers).GetValue(viewer);
+                renderer.timerunning = false;
+                renderer.SetTimeOfDay(7.8f);
+                renderer.FixedAnimationTime = 1;
+                Debug.Log($"PAN_CONDITIONS 07:48, weather {renderer.weather.CurrentWeatherType?.Name}");
+            }
+            panStart = now + (SettledPan ? 26 : 12);
         }
         double elapsed = now - panStart;
-        if (elapsed < 0) return;
+        if (elapsed < (SettledPan ? -6 : 0)) return;
         Camera.main.transform.rotation = Quaternion.Euler(10, (float)elapsed * 60, 0);
+        if (elapsed < 0) return;
         if (viewer.FramesPresented != panFrame)
         {
-            if (lastPanFrame > 0) panFrameIntervals.Add((now - lastPanFrame) * 1000);
+            if (lastPanFrame > 0)
+            {
+                panFrameIntervals.Add((now - lastPanFrame) * 1000);
+                panWorldDraws += viewer.UnityWorldDrawCount;
+                panShadowDraws += viewer.UnityShadowDrawCount;
+            }
             lastPanFrame = now;
             panFrame = viewer.FramesPresented;
         }
-        if (elapsed < 8) return;
+        if (elapsed < (SettledPan ? 12 : 8)) return;
         if (panFrameIntervals.Count < 10) throw new InvalidDataException("Too few rendered frames during the pan.");
-        panFrameIntervals.Sort();
         string backend = native ? "Native" : "Legacy";
+        if (SettledPan)
+        {
+            const string folder = "Builds/Verification/ShadowPan";
+            Directory.CreateDirectory(folder);
+            using var csv = new StreamWriter(Path.Combine(folder, backend + ".csv"));
+            csv.WriteLine("frame_interval_ms");
+            foreach (double interval in panFrameIntervals)
+                csv.WriteLine(interval.ToString("F3", CultureInfo.InvariantCulture));
+            if (native)
+                Debug.Log($"PAN_DRAWS mean world {panWorldDraws / panFrameIntervals.Count}, shadow {panShadowDraws / panFrameIntervals.Count}");
+        }
+        panFrameIntervals.Sort();
         Debug.Log($"PAN_CAPTURE {backend}: {panFrameIntervals.Count} samples, " +
             $"median {panFrameIntervals[panFrameIntervals.Count / 2]:F1} ms, " +
             $"p95 {panFrameIntervals[panFrameIntervals.Count * 95 / 100]:F1} ms");

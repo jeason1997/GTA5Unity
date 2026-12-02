@@ -130,6 +130,7 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
     {
         if (!initialized) return;
         StopUnityWorld();
+        externalUnityTextures.Clear();
         ClearUnityWaterMeshes();
         ClearUnityOverlays();
         ClearUnityNightLights();

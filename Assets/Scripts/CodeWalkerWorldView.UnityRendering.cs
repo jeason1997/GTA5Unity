@@ -130,7 +130,15 @@ public sealed partial class CodeWalkerWorldView
             DrawUnitySkydome(camera);
             if (rendererWorld.timecycle.IsNightTime) DrawUnityMoon(camera);
         }
-        var sun = ToUnity(rendererWorld.WorldLights.Params.LightDir);
+        var lights = rendererWorld.WorldLights.Params;
+        var sun = ToUnity(lights.LightDir);
+        unityWorldCommands.SetGlobalVector("_SunDirection", sun);
+        unityWorldCommands.SetGlobalVector("_SunColour", UnityLightColour(lights.LightDirColour));
+        unityWorldCommands.SetGlobalVector("_AmbientLight", UnityLightColour(lights.LightDirAmbColour));
+        unityWorldCommands.SetGlobalVector("_AmbientNaturalUp", UnityLightColour(lights.LightNaturalAmbUp));
+        unityWorldCommands.SetGlobalVector("_AmbientNaturalDown", UnityLightColour(lights.LightNaturalAmbDown));
+        unityWorldCommands.SetGlobalVector("_AmbientArtificialUp", UnityLightColour(lights.LightArtificialAmbUp));
+        unityWorldCommands.SetGlobalVector("_AmbientArtificialDown", UnityLightColour(lights.LightArtificialAmbDown));
         PrepareUnityShadows(camera, sun);
         DrawUnityClouds(camera);
         var pickables = rendererWorld.RenderedDrawables;
@@ -142,20 +150,20 @@ public sealed partial class CodeWalkerWorldView
                 !weatherFilter || weather == null ? new MetaHash(0) : weather.NameHash, visibleMaps);
             var entities = rendererWorld.UpdateWorldLod(visibleMaps);
             BindUnityLocalLights(camera, entities);
-            DrawUnityWorldEntities(entities, sun);
+            DrawUnityWorldEntities(entities);
             if (rendererWorld.rendergrass &&
-                rendererWorld.renderworldMaxLOD == rage__eLodType.LODTYPES_DEPTH_ORPHANHD) DrawUnityGrass(sun);
-            if (rendererWorld.rendercars) DrawUnityCarGenerators(sun);
+                rendererWorld.renderworldMaxLOD == rage__eLodType.LODTYPES_DEPTH_ORPHANHD) DrawUnityGrass();
+            if (rendererWorld.rendercars) DrawUnityCarGenerators();
             DrawUnityWater(camera, sun);
         }
         else if (viewMode == ViewMode.Ymaps)
         {
             LoadNamedYmaps();
-            foreach (var map in visibleMaps.Values) DrawUnityYmap(map, sun);
-            if (rendererWorld.rendergrass) DrawUnityGrass(sun);
-            if (rendererWorld.rendercars) DrawUnityCarGenerators(sun);
+            foreach (var map in visibleMaps.Values) DrawUnityYmap(map);
+            if (rendererWorld.rendergrass) DrawUnityGrass();
+            if (rendererWorld.rendercars) DrawUnityCarGenerators();
         }
-        else DrawUnityModel(sun);
+        else DrawUnityModel();
         DrawDeferredUnitySurfaces();
         if (selectRequested && viewMode != ViewMode.Model) SelectEntityAtPointer();
         DrawUnityWorldOverlays();
@@ -223,7 +231,7 @@ public sealed partial class CodeWalkerWorldView
     private readonly HashSet<YmapEntityDef> unityStreamingParents = new();
     private bool UnityWorldMeshesReady { get; set; }
 
-    private void DrawUnityWorldEntities(IReadOnlyList<YmapEntityDef> entities, Vector3 sun)
+    private void DrawUnityWorldEntities(IReadOnlyList<YmapEntityDef> entities)
     {
         unityStreamingParents.Clear();
         foreach (var entity in entities)
@@ -250,13 +258,13 @@ public sealed partial class CodeWalkerWorldView
         {
             if (entity.Archetype == null || !rendererWorld.RenderIsEntityFinalRender(entity)) continue;
             if (!entity.IsMlo) requested++;
-            if (DrawUnityEntity(entity, sun) && !entity.IsMlo) submitted++;
+            if (DrawUnityEntity(entity) && !entity.IsMlo) submitted++;
         }
-        foreach (var parent in unityStreamingParents) DrawUnityEntity(parent, sun);
+        foreach (var parent in unityStreamingParents) DrawUnityEntity(parent);
         UnityWorldMeshesReady = requested > 0 && submitted * 100 >= requested * 95;
     }
 
-    private bool DrawUnityEntity(YmapEntityDef entity, Vector3 sun)
+    private bool DrawUnityEntity(YmapEntityDef entity)
     {
         var archetype = entity?.Archetype;
         if (!rendererWorld.renderentities || archetype == null ||
@@ -266,21 +274,22 @@ public sealed partial class CodeWalkerWorldView
             var interior = entity.MloInstance;
             bool submitted = false;
             if (interior?.Entities != null)
-                foreach (var child in interior.Entities) submitted |= DrawUnityEntity(child, sun);
+                foreach (var child in interior.Entities) submitted |= DrawUnityEntity(child);
             if (interior?.EntitySets != null)
                 foreach (var set in interior.EntitySets)
                     if (set?.VisibleOrForced == true && set.Entities != null)
-                        foreach (var child in set.Entities) submitted |= DrawUnityEntity(child, sun);
+                        foreach (var child in set.Entities) submitted |= DrawUnityEntity(child);
             if (submitted) return true;
         }
         var drawable = source.Cache.TryGetDrawable(archetype);
         var q = entity.Orientation;
         var matrix = Matrix4x4.TRS(ToUnity(entity.Position), new Quaternion(-q.X, -q.Z, -q.Y, q.W), ToUnity(entity.Scale));
         uint tintIndex = entity._CEntityDef.tintValue;
-        bool submittedDrawable = SubmitUnityDrawable(drawable, archetype, matrix, sun, tintIndex: tintIndex);
+        bool castShadow = CanCastUnityWorldShadow(entity);
+        bool submittedDrawable = SubmitUnityDrawable(drawable, archetype, matrix, tintIndex: tintIndex, castShadow: castShadow);
         var cloth = (drawable as FragDrawable)?.OwnerFragment?.DrawableCloth;
         if (cloth != null && cloth != drawable)
-            submittedDrawable |= SubmitUnityDrawable(cloth, archetype, matrix, sun, tintIndex: tintIndex);
+            submittedDrawable |= SubmitUnityDrawable(cloth, archetype, matrix, tintIndex: tintIndex, castShadow: castShadow);
         if (!submittedDrawable) return false;
         if (TrackRenderedEntities)
             rendererWorld.RenderedDrawables.Add(new CodeWalker.Rendering.RenderedDrawable
@@ -288,8 +297,8 @@ public sealed partial class CodeWalkerWorldView
         return true;
     }
 
-    private bool SubmitUnityDrawable(DrawableBase drawable, Archetype archetype, Matrix4x4 matrix, Vector3 sun,
-        int instanceCount = 0, uint tintIndex = 0)
+    private bool SubmitUnityDrawable(DrawableBase drawable, Archetype archetype, Matrix4x4 matrix,
+        int instanceCount = 0, uint tintIndex = 0, bool castShadow = true)
     {
         var entry = GetUnityMeshEntry(drawable);
         if (entry?.Mesh == null) return false;
@@ -318,7 +327,7 @@ public sealed partial class CodeWalkerWorldView
             bool deferSurface = transparent || waterSurface;
             var properties = deferSurface ? GetDeferredProperties() : unitySurfaceProperties;
             properties.Clear();
-            properties.SetFloat("_WorldDistanceMap", entry.DistanceMaps[surface] ? 1 : 0);
+            if (entry.DistanceMaps[surface]) properties.SetFloat("_WorldDistanceMap", 1);
             if (treeBillboard)
             {
                 properties.SetVector("_WorldTreeNormal", entry.TreeNormals[surface]);
@@ -344,26 +353,19 @@ public sealed partial class CodeWalkerWorldView
                 properties.SetVector("_WorldAnimUv0", ToShaderVector(animated.globalAnimUV0));
                 properties.SetVector("_WorldAnimUv1", ToShaderVector(animated.globalAnimUV1));
             }
-            properties.SetFloat("_WorldAlphaMode", transparent ? 1 : 0);
+            if (transparent) properties.SetFloat("_WorldAlphaMode", 1);
             if (waterSurface)
             {
                 properties.SetFloat("_WorldWaterTexture", texture != null ? 1 : 0);
                 properties.SetFloat("_WorldWaterShaderMode", entry.WaterShaderModes[surface]);
             }
-            properties.SetFloat("_WorldWindDeformation", instanceCount == 0 && entry.WindDeformation[surface] ? 1 : 0);
-            properties.SetVector("_SunDirection", sun);
-            var lights = rendererWorld.WorldLights.Params;
-            properties.SetVector("_SunColour", UnityLightColour(lights.LightDirColour));
-            properties.SetVector("_AmbientLight", UnityLightColour(lights.LightDirAmbColour));
-            properties.SetVector("_AmbientNaturalUp", UnityLightColour(lights.LightNaturalAmbUp));
-            properties.SetVector("_AmbientNaturalDown", UnityLightColour(lights.LightNaturalAmbDown));
-            properties.SetVector("_AmbientArtificialUp", UnityLightColour(lights.LightArtificialAmbUp));
-            properties.SetVector("_AmbientArtificialDown", UnityLightColour(lights.LightArtificialAmbDown));
+            if (instanceCount == 0 && entry.WindDeformation[surface])
+                properties.SetFloat("_WorldWindDeformation", 1);
             bool baseAlpha = entry.Terrain[surface] == null && !transparent &&
                 entry.TintMode[surface] != 3;
-            properties.SetFloat("_Cutout",
-                (baseAlpha || entry.Cutout[surface] || instanceCount > 0) && texture != null ? 1 : 0);
-            properties.SetFloat("_WorldEmission", entry.Emissive[surface] ? 1f : 0f);
+            if ((baseAlpha || entry.Cutout[surface] || instanceCount > 0) && texture != null)
+                properties.SetFloat("_Cutout", 1);
+            if (entry.Emissive[surface]) properties.SetFloat("_WorldEmission", 1);
             if (texture != null)
             {
                 properties.SetTexture("_MainTex", texture);
@@ -423,7 +425,7 @@ public sealed partial class CodeWalkerWorldView
             {
                 unityWorldCommands.DrawMesh(entry.Mesh, surfaceMatrix, unityWorldMaterial, surface,
                     entry.Cutout[surface] ? 15 : 0, properties);
-                if (!entry.Lines[surface] && !treeBillboard) SubmitUnityShadow(entry.Mesh, surfaceMatrix, surface);
+                if (castShadow && !entry.Lines[surface] && !treeBillboard) SubmitUnityShadow(entry.Mesh, surfaceMatrix, surface);
             }
             UnityWorldDrawCount++;
             if (treeBillboard) UnityTreeLodDrawCount++;
@@ -574,7 +576,7 @@ public sealed partial class CodeWalkerWorldView
         unityWorldCommands.DrawMesh(unitySelectionBounds, transform * bounds, unityWorldMaterial, 0, 3);
     }
 
-    private void DrawUnityGrass(Vector3 sun)
+    private void DrawUnityGrass()
     {
         if (!SystemInfo.supportsInstancing) return;
         var camera = rendererWorld.camera;
@@ -632,30 +634,30 @@ public sealed partial class CodeWalkerWorldView
                 var tint = instance.Color;
                 grassColors[count++] = new Vector4(tint.b0 / 255f, tint.b1 / 255f, tint.b2 / 255f, 1);
                 if (count != grassMatrices.Length) continue;
-                if (SubmitUnityDrawable(drawable, archetype, Matrix4x4.identity, sun, count))
+                if (SubmitUnityDrawable(drawable, archetype, Matrix4x4.identity, count))
                     UnityGrassInstanceCount += count;
                 count = 0;
             }
-            if (count > 0 && SubmitUnityDrawable(drawable, archetype, Matrix4x4.identity, sun, count))
+            if (count > 0 && SubmitUnityDrawable(drawable, archetype, Matrix4x4.identity, count))
                 UnityGrassInstanceCount += count;
         }
     }
 
-    private void DrawUnityYmap(YmapFile map, Vector3 sun)
+    private void DrawUnityYmap(YmapFile map)
     {
         if (!map.Loaded || map.RootEntities == null) return;
         if (rendererWorld.usedynamiclod)
         {
-            foreach (var entity in map.RootEntities) DrawUnityYmapLod(entity, sun);
+            foreach (var entity in map.RootEntities) DrawUnityYmapLod(entity);
             return;
         }
         var entities = rendererWorld.renderchildents ? map.AllEntities : map.RootEntities;
         if (entities == null) return;
         foreach (var entity in entities)
-            if (!rendererWorld.renderchildents || entity.Children == null) DrawUnityEntity(entity, sun);
+            if (!rendererWorld.renderchildents || entity.Children == null) DrawUnityEntity(entity);
     }
 
-    private bool DrawUnityYmapLod(YmapEntityDef entity, Vector3 sun)
+    private bool DrawUnityYmapLod(YmapEntityDef entity)
     {
         var archetype = entity.Archetype;
         if (archetype == null || entity.Ymap?.Loaded != true) return false;
@@ -666,13 +668,13 @@ public sealed partial class CodeWalkerWorldView
         if (distance * rendererWorld.lodthreshold < lodDistance && entity.ChildrenMerged?.Length > 0)
         {
             bool ready = true;
-            foreach (var child in entity.ChildrenMerged) ready &= DrawUnityYmapLod(child, sun);
+            foreach (var child in entity.ChildrenMerged) ready &= DrawUnityYmapLod(child);
             if (ready || !rendererWorld.waitforchildrentoload) return true;
         }
-        return DrawUnityEntity(entity, sun);
+        return DrawUnityEntity(entity);
     }
 
-    private void DrawUnityModel(Vector3 sun)
+    private void DrawUnityModel()
     {
         string name = modelName.Trim();
         if (!uint.TryParse(name, out uint hash)) hash = JenkHash.GenHash(name);
@@ -684,7 +686,7 @@ public sealed partial class CodeWalkerWorldView
         {
             if (cache.GetYmap(hash) is YmapFile map)
             {
-                DrawUnityYmap(map, sun);
+                DrawUnityYmap(map);
                 return;
             }
             var drawableFile = cache.GetYdr(hash);
@@ -696,9 +698,9 @@ public sealed partial class CodeWalkerWorldView
                 modelDrawable = fragment.Fragment?.Drawable;
             }
         }
-        if (!SubmitUnityDrawable(modelDrawable, modelArchetype, Matrix4x4.identity, sun)) return;
+        if (!SubmitUnityDrawable(modelDrawable, modelArchetype, Matrix4x4.identity)) return;
         fragmentAsset ??= (modelDrawable as FragDrawable)?.OwnerFragment;
-        DrawUnityFragmentParts(fragmentAsset, modelArchetype, Matrix4x4.identity, sun);
+        DrawUnityFragmentParts(fragmentAsset, modelArchetype, Matrix4x4.identity);
         if (framedModel == name) return;
         framedModel = name;
         var bounds = unityMeshes[modelDrawable].Mesh.bounds;
@@ -1169,6 +1171,8 @@ public sealed partial class CodeWalkerWorldView
 
     private readonly Dictionary<(CodeWalker.GameFiles.Texture, bool), UnityTextureEntry> unityTextures = new();
     private readonly List<(CodeWalker.GameFiles.Texture, bool)> expiredUnityTextures = new();
+    private readonly Dictionary<(Archetype, uint, bool), (CodeWalker.GameFiles.Texture Texture, int RefreshFrame)> externalUnityTextures = new();
+    private readonly List<(Archetype, uint, bool)> expiredExternalTextures = new();
 
     private static TextureBase FindDiffuse(DrawableGeometry geometry)
     {
@@ -1237,6 +1241,9 @@ public sealed partial class CodeWalkerWorldView
             ?? drawable.ShaderGroup?.TextureDictionary?.Lookup(reference.NameHash);
         if (texture == null)
         {
+            var key = (archetype, (uint)reference.NameHash, rendererWorld.renderhdtextures);
+            if (externalUnityTextures.TryGetValue(key, out var resolved) && frame < resolved.RefreshFrame)
+                return AcquireUnityTexture(resolved.Texture, frame, linear);
             var cache = source.Cache;
             uint dictionary = archetype?.TextureDict.Hash ?? 0;
             if (rendererWorld.renderhdtextures && archetype != null)
@@ -1257,6 +1264,8 @@ public sealed partial class CodeWalkerWorldView
                 var resident = cache.TryGetTextureDictForTexture(reference.NameHash);
                 if (resident?.Loaded == true) texture = resident.TextureDict?.Lookup(reference.NameHash);
             }
+            if (texture != null)
+                externalUnityTextures[key] = (texture, frame + 120 + (int)((uint)reference.NameHash & 63));
         }
 
         return AcquireUnityTexture(texture, frame, linear);
@@ -1358,6 +1367,10 @@ public sealed partial class CodeWalkerWorldView
 
     private void EvictUnityTextures(int frame)
     {
+        foreach (var pair in externalUnityTextures)
+            if (frame - pair.Value.RefreshFrame > 240) expiredExternalTextures.Add(pair.Key);
+        foreach (var key in expiredExternalTextures) externalUnityTextures.Remove(key);
+        expiredExternalTextures.Clear();
         foreach (var pair in unityTextures)
             if (frame - pair.Value.LastFrame > 240) expiredUnityTextures.Add(pair.Key);
         foreach (var texture in expiredUnityTextures)
@@ -1372,6 +1385,7 @@ public sealed partial class CodeWalkerWorldView
     {
         foreach (var entry in unityTextures.Values) Destroy(entry.Texture);
         unityTextures.Clear();
+        externalUnityTextures.Clear();
     }
 
     private static Vector3 ToUnity(DxVector value) => new(value.X, value.Z, value.Y);

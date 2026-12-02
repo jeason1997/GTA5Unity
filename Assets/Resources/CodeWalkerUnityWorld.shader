@@ -31,6 +31,7 @@ Shader "Hidden/CodeWalker/UnityWorld"
         }
         float4 FragOverlay(OverlayVertex input) : SV_Target { return input.color; }
             sampler2D _MainTex;
+            float4 _MainTex_TexelSize;
             sampler2D _DiffuseOverlay, _WorldTintPalette;
             float _DiffuseOverlayEnabled, _WorldTintMode, _WorldTintRow;
             sampler2D _WorldNormalMap;
@@ -48,8 +49,9 @@ Shader "Hidden/CodeWalker/UnityWorld"
             StructuredBuffer<int> _CodeWalkerLocalLightCells;
             float4 _CodeWalkerLightGrid;
             float _WorldNormalEncoding;
-            sampler2D _CodeWalkerShadowMap;
-            float _CodeWalkerShadows;
+            Texture2D<float> _CodeWalkerShadowMap;
+            SamplerState sampler_CodeWalkerShadowMap;
+            float _CodeWalkerShadows, _CodeWalkerContactShadows;
             sampler2D _Terrain0, _Terrain1, _Terrain2, _Terrain3, _TerrainMask;
             sampler2D _TerrainNormal0, _TerrainNormal1, _TerrainNormal2, _TerrainNormal3;
             float _TerrainBlend, _TerrainMaskEnabled, _TerrainNormalEnabled;
@@ -169,22 +171,111 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 return output;
             }
 
-            sampler2D _CodeWalkerFarShadowMap;
+            Texture2D<float> _CodeWalkerFarShadowMap;
+            float _CodeWalkerShadowSize, _CodeWalkerFarShadowSize;
 
-            float SampleShadowMap(sampler2D shadowMap, float3 light, float bias)
+            float2 ShadowReceiverSlope(float3 normal, float3 right, float3 up, float3 depth)
             {
-                if (max(abs(light.x), abs(light.y)) > 0.99 || light.z <= 0 || light.z >= 1) return 1;
+                float alignment = dot(normal, normalize(depth));
+                alignment = (alignment < 0 ? -1 : 1) * max(abs(alignment), 0.02);
+                return -2 * length(depth) / alignment *
+                    float2(dot(normal, right) / dot(right, right), dot(normal, up) / dot(up, up));
+            }
+
+            float4 ShadowQuadVisibility(float4 depths, float depth, float first, float2 gradient)
+            {
+                float4 correction = clamp(first + float4(0, gradient.x, gradient.y, gradient.x + gradient.y),
+                    -0.007, 0.007);
+                return step(depth + correction, depths);
+            }
+
+            float4 ShadowContact(float4 depths, float depth, float first, float2 gradient, float range)
+            {
+                float4 correction = clamp(first + float4(0, gradient.x, gradient.y, gradient.x + gradient.y),
+                    -0.007, 0.007);
+                float4 gap = depth + correction - depths;
+                return smoothstep(range * 0.015, range * 0.04, gap) *
+                    (1 - smoothstep(range * 0.80, range, gap));
+            }
+
+            float SampleShadowMap(Texture2D<float> shadowMap, float3 light, float2 slope, float size,
+                float contactBias, float contactRange)
+            {
                 float2 uv = light.xy * 0.5 + 0.5;
                 #if UNITY_UV_STARTS_AT_TOP
                     uv.y = 1 - uv.y;
+                    slope.y = -slope.y;
                 #endif
-                const float tap = 0.5 / 1024;
-                float depth = light.z - bias;
-                float lightCount = step(depth, tex2D(shadowMap, uv + float2(-tap, -tap)).r)
-                    + step(depth, tex2D(shadowMap, uv + float2(-tap, tap)).r)
-                    + step(depth, tex2D(shadowMap, uv + float2(tap, -tap)).r)
-                    + step(depth, tex2D(shadowMap, uv + float2(tap, tap)).r);
-                return lightCount * 0.25;
+                float texelSize = 1 / size;
+                float2 weight = frac(uv * size - 0.5);
+                float2 gradient = slope * texelSize;
+                float depth = light.z - 0.00055;
+                float first = -dot(weight, gradient);
+                #if defined(SHADER_API_D3D11) && SHADER_TARGET >= 45
+                    // Nine bilinear comparisons share a four-by-four footprint.
+                    float4 topLeftDepth = shadowMap.GatherRed(sampler_CodeWalkerShadowMap, uv, int2(-1, -1)).wzxy;
+                    float4 topRightDepth = shadowMap.GatherRed(sampler_CodeWalkerShadowMap, uv, int2(1, -1)).wzxy;
+                    float4 bottomLeftDepth = shadowMap.GatherRed(sampler_CodeWalkerShadowMap, uv, int2(-1, 1)).wzxy;
+                    float4 bottomRightDepth = shadowMap.GatherRed(sampler_CodeWalkerShadowMap, uv, int2(1, 1)).wzxy;
+                    float4 topLeft = ShadowQuadVisibility(topLeftDepth,
+                        depth, first - gradient.x - gradient.y, gradient);
+                    float4 topRight = ShadowQuadVisibility(topRightDepth,
+                        depth, first + gradient.x - gradient.y, gradient);
+                    float4 bottomLeft = ShadowQuadVisibility(bottomLeftDepth,
+                        depth, first - gradient.x + gradient.y, gradient);
+                    float4 bottomRight = ShadowQuadVisibility(bottomRightDepth,
+                        depth, first + gradient.x + gradient.y, gradient);
+                    float2 left = float2(1 - weight.x, 1);
+                    float2 right = float2(1, weight.x);
+                    float top = dot(topLeft.xy, left) + dot(topRight.xy, right);
+                    float center = dot(topLeft.zw + bottomLeft.xy, left) +
+                        dot(topRight.zw + bottomRight.xy, right);
+                    float bottom = dot(bottomLeft.zw, left) + dot(bottomRight.zw, right);
+                    float filtered = (top * (1 - weight.y) + center + bottom * weight.y) / 9;
+                    if (contactRange <= 0) return filtered;
+
+                    float contactReceiver = light.z - contactBias;
+                    float4 cTL = ShadowContact(topLeftDepth, contactReceiver, first - gradient.x - gradient.y, gradient, contactRange);
+                    float4 cTR = ShadowContact(topRightDepth, contactReceiver, first + gradient.x - gradient.y, gradient, contactRange);
+                    float4 cBL = ShadowContact(bottomLeftDepth, contactReceiver, first - gradient.x + gradient.y, gradient, contactRange);
+                    float4 cBR = ShadowContact(bottomRightDepth, contactReceiver, first + gradient.x + gradient.y, gradient, contactRange);
+                    // Weight both kernels continuously across texel boundaries.
+                    float contactTop = dot(cTL.xy, left) + dot(cTR.xy, right);
+                    float contactMiddle = dot(cTL.zw + cBL.xy, left) + dot(cTR.zw + cBR.xy, right);
+                    float contactBottom = dot(cBL.zw, left) + dot(cBR.zw, right);
+                    float wideContact = (contactTop * (1 - weight.y) + contactMiddle + contactBottom * weight.y) / 9;
+                    float4 bilinear = float4((1 - weight.x) * (1 - weight.y), weight.x * (1 - weight.y),
+                        (1 - weight.x) * weight.y, weight.x * weight.y);
+                    float centerContact = dot(float4(cTL.w, cTR.z, cBL.y, cBR.x), bilinear);
+                    float shoulder = 0;
+                    float outerVisibility = 0;
+                    // Soften the outer penumbra in the denser grazing-angle map.
+                    [unroll]
+                    for (int y = -2; y <= 2; y += 4)
+                    {
+                        [unroll]
+                        for (int x = -2; x <= 2; x += 4)
+                        {
+                            float2 offset = float2(x, y);
+                            float4 depths = shadowMap.GatherRed(sampler_CodeWalkerShadowMap,
+                                uv + offset * texelSize).wzxy;
+                            float corner = first + dot(offset, gradient);
+                            shoulder += dot(ShadowContact(depths, contactReceiver, corner, gradient, contactRange), bilinear);
+                            outerVisibility += dot(ShadowQuadVisibility(depths, depth, corner, gradient), bilinear);
+                        }
+                    }
+                    float occlusion = lerp(shoulder * 0.25, lerp(wideContact, centerContact, 0.25), 0.65);
+                    return min(lerp(filtered, outerVisibility * 0.25, 0.4), 1 - smoothstep(0.12, 0.67, occlusion));
+                #else
+                    float2 center = uv - weight * texelSize;
+                    float4 depths = float4(
+                        shadowMap.SampleLevel(sampler_CodeWalkerShadowMap, center, 0),
+                        shadowMap.SampleLevel(sampler_CodeWalkerShadowMap, center + float2(texelSize, 0), 0),
+                        shadowMap.SampleLevel(sampler_CodeWalkerShadowMap, center + float2(0, texelSize), 0),
+                        shadowMap.SampleLevel(sampler_CodeWalkerShadowMap, center + texelSize, 0));
+                    float4 lit = ShadowQuadVisibility(depths, depth, first, gradient);
+                    return lerp(lerp(lit.x, lit.y, weight.x), lerp(lit.z, lit.w, weight.x), weight.y);
+                #endif
             }
 
             float ShadowCoverage(float3 light)
@@ -196,20 +287,48 @@ Shader "Hidden/CodeWalker/UnityWorld"
             float GetWorldShadow(float3 world, float3 normal)
             {
                 if (_CodeWalkerShadows < 0.5) return 1;
-                float3 nearLight = ShadowSpace(world + normal * 0.55);
+                float3 nearLight = ShadowSpace(world + normal * lerp(0.55, 0.035, _CodeWalkerContactShadows));
                 float nearCoverage = ShadowCoverage(nearLight);
-                if (nearCoverage >= 1) return SampleShadowMap(_CodeWalkerShadowMap, nearLight, 0.00055);
+                float nearShadow = 1;
+                [branch]
+                if (nearCoverage > 0)
+                {
+                    float2 nearSlope = ShadowReceiverSlope(normal, _CodeWalkerShadowRight, _CodeWalkerShadowUp, _CodeWalkerShadowDepth);
+                    float depthScale = length(_CodeWalkerShadowDepth);
+                    nearShadow = SampleShadowMap(_CodeWalkerShadowMap, nearLight, nearSlope, _CodeWalkerShadowSize,
+                        0.10 * depthScale,
+                        7 * depthScale * _CodeWalkerContactShadows);
+                    if (nearCoverage >= 1) return nearShadow;
+                }
                 float3 offset = world + normal * 1.5 - _CodeWalkerFarShadowOrigin;
                 float3 farLight = float3(dot(offset, _CodeWalkerFarShadowRight), dot(offset, _CodeWalkerFarShadowUp),
                     dot(offset, _CodeWalkerFarShadowDepth));
-                float farShadow = lerp(1, SampleShadowMap(_CodeWalkerFarShadowMap, farLight, 0.00055),
-                    ShadowCoverage(farLight));
-                return lerp(farShadow, SampleShadowMap(_CodeWalkerShadowMap, nearLight, 0.00055), nearCoverage);
+                float farCoverage = ShadowCoverage(farLight);
+                float farShadow = 1;
+                [branch]
+                if (farCoverage > 0)
+                {
+                    float2 farSlope = ShadowReceiverSlope(normal, _CodeWalkerFarShadowRight, _CodeWalkerFarShadowUp, _CodeWalkerFarShadowDepth);
+                    farShadow = lerp(1, SampleShadowMap(_CodeWalkerFarShadowMap, farLight, farSlope, _CodeWalkerFarShadowSize,
+                        0, 0), farCoverage);
+                }
+                return lerp(farShadow, nearShadow, nearCoverage);
             }
 
             float4 Frag(Output input) : SV_Target
             {
-                float4 diffuse = tex2D(_MainTex, input.uv);
+                float2 uvDx = ddx(input.uv);
+                float2 uvDy = ddy(input.uv);
+                float2 texels = _MainTex_TexelSize.zw;
+                float footprint = max(length(uvDx * texels), length(uvDy * texels));
+                // Broaden the footprint of minified ground materials before the viewport is scaled.
+                float filter = 1 + 0.65 * smoothstep(1, 3, footprint) *
+                    smoothstep(0.35, 0.75, abs(input.normal.y));
+                if (_WorldTreeNormal.w > 0.5 || _GrassTintEnabled > 0.5 || _WorldDistanceMap > 0.5)
+                    filter = 1;
+                uvDx *= filter;
+                uvDy *= filter;
+                float4 diffuse = tex2Dgrad(_MainTex, input.uv, uvDx, uvDy);
                 float3 tintValue = 1;
                 if (_DiffuseOverlayEnabled > 0.5)
                 {
@@ -236,8 +355,10 @@ Shader "Hidden/CodeWalker/UnityWorld"
                         float2 mask = tex2D(_TerrainMask, input.maskUv).bg;
                         terrainWeights = _TerrainBlend > 2.5 ? mask : lerp(mask, terrainWeights, input.weights.z);
                     }
-                    float4 a = lerp(tex2D(_Terrain0, input.uv), tex2D(_Terrain1, input.uv), terrainWeights.x);
-                    float4 b = lerp(tex2D(_Terrain2, input.uv), tex2D(_Terrain3, input.uv), terrainWeights.x);
+                    float4 a = lerp(tex2Dgrad(_Terrain0, input.uv, uvDx, uvDy),
+                        tex2Dgrad(_Terrain1, input.uv, uvDx, uvDy), terrainWeights.x);
+                    float4 b = lerp(tex2Dgrad(_Terrain2, input.uv, uvDx, uvDy),
+                        tex2Dgrad(_Terrain3, input.uv, uvDx, uvDy), terrainWeights.x);
                     diffuse = lerp(a, b, terrainWeights.y);
                 }
                 diffuse.rgb *= tintValue;
@@ -248,11 +369,13 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 float3 normal = normalize(input.normal);
                 if ((_WorldNormalEncoding > 0.5 || _TerrainNormalEnabled > 0.5) && abs(input.tangent.w) > 0.1)
                 {
-                    float2 sampleNormal = tex2D(_WorldNormalMap, input.uv).rg;
+                    float2 sampleNormal = tex2Dgrad(_WorldNormalMap, input.uv, uvDx, uvDy).rg;
                     if (_TerrainNormalEnabled > 0.5)
                     {
-                        float2 a = lerp(tex2D(_TerrainNormal0, input.uv).rg, tex2D(_TerrainNormal1, input.uv).rg, terrainWeights.x);
-                        float2 b = lerp(tex2D(_TerrainNormal2, input.uv).rg, tex2D(_TerrainNormal3, input.uv).rg, terrainWeights.x);
+                        float2 a = lerp(tex2Dgrad(_TerrainNormal0, input.uv, uvDx, uvDy).rg,
+                            tex2Dgrad(_TerrainNormal1, input.uv, uvDx, uvDy).rg, terrainWeights.x);
+                        float2 b = lerp(tex2Dgrad(_TerrainNormal2, input.uv, uvDx, uvDy).rg,
+                            tex2Dgrad(_TerrainNormal3, input.uv, uvDx, uvDy).rg, terrainWeights.x);
                         sampleNormal = lerp(a, b, terrainWeights.y);
                     }
                     float2 xy = sampleNormal * 2 - 1;
@@ -265,10 +388,11 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 float3 ambient = _AmbientLight
                     + lerp(_AmbientNaturalUp, _AmbientNaturalDown, hemisphere) * input.vertexLighting.x
                     + lerp(_AmbientArtificialUp, _AmbientArtificialDown, hemisphere) * input.vertexLighting.y;
-                float shadow = GetWorldShadow(input.world, normal);
+                float shadow = GetWorldShadow(input.world, normalize(input.normal));
                 float3 sun = normalize(_SunDirection);
                 float3 direct = _SunColour * saturate(dot(normal, sun)) * shadow;
-                float4 surfaceSpecular = _WorldSpecularEnabled > 0.5 ? tex2D(_WorldSpecularMap, input.uv) : 0.1;
+                float4 surfaceSpecular = _WorldSpecularEnabled > 0.5 ?
+                    tex2Dgrad(_WorldSpecularMap, input.uv, uvDx, uvDy) : 0.1;
                 surfaceSpecular.rg *= surfaceSpecular.rg;
                 float specularStrength = _WorldTreeNormal.w > 0.5 ? 0 :
                     saturate(sqrt(max(0, _WorldMaterialResponse.y * dot(surfaceSpecular.rgb, _WorldSpecularMask))));
@@ -405,7 +529,6 @@ Shader "Hidden/CodeWalker/UnityWorld"
         {
             Cull Off
             ZWrite On
-            Blend SrcAlpha OneMinusSrcAlpha
             CGPROGRAM
             #pragma vertex VertWater
             #pragma fragment FragWater

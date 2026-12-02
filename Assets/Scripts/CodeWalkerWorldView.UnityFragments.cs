@@ -6,10 +6,10 @@ public sealed partial class CodeWalkerWorldView
 {
     public int UnityFragmentPartCount { get; private set; }
 
-    private void DrawUnityFragmentParts(FragType fragment, Archetype archetype, Matrix4x4 matrix, Vector3 sun)
+    private void DrawUnityFragmentParts(FragType fragment, Archetype archetype, Matrix4x4 matrix)
     {
         if (fragment == null) return;
-        if (SubmitUnityDrawable(fragment.DrawableCloth, archetype, matrix, sun)) UnityFragmentPartCount++;
+        if (SubmitUnityDrawable(fragment.DrawableCloth, archetype, matrix)) UnityFragmentPartCount++;
         var lod = fragment.PhysicsLODGroup?.PhysicsLOD1;
         var children = lod?.Children?.data_items;
         var poses = lod?.FragTransforms?.Matrices;
@@ -46,8 +46,8 @@ public sealed partial class CodeWalkerWorldView
             converted.SetColumn(1, ToUnity(new DxVector(pose.M31, pose.M32, pose.M33)));
             converted.SetColumn(2, ToUnity(new DxVector(pose.M21, pose.M22, pose.M23)));
             converted.SetColumn(3, new Vector4(offset.x, offset.y, offset.z, 1));
-            if (SubmitUnityDrawable(part, archetype, matrix * converted, sun)) UnityFragmentPartCount++;
-            if (SubmitUnityDrawable(child.Drawable2, archetype, matrix * converted, sun)) UnityFragmentPartCount++;
+            if (SubmitUnityDrawable(part, archetype, matrix * converted)) UnityFragmentPartCount++;
+            if (SubmitUnityDrawable(child.Drawable2, archetype, matrix * converted)) UnityFragmentPartCount++;
         }
     }
 
@@ -58,7 +58,7 @@ public sealed partial class CodeWalkerWorldView
         _ => 0
     };
 
-    private void DrawUnityCarGenerators(Vector3 sun)
+    private void DrawUnityCarGenerators()
     {
         var camera = rendererWorld.camera;
         float distance = 200 * rendererWorld.renderworldDetailDistMult;
@@ -77,8 +77,8 @@ public sealed partial class CodeWalkerWorldView
                 var q = SharpDX.Quaternion.Multiply(car.Orientation,
                     SharpDX.Quaternion.RotationAxis(DxVector.UnitZ, -Mathf.PI * 0.5f));
                 var matrix = Matrix4x4.TRS(ToUnity(car.Position), new Quaternion(-q.X, -q.Z, -q.Y, q.W), Vector3.one);
-                if (SubmitUnityDrawable(file.Fragment.Drawable, null, matrix, sun))
-                    DrawUnityFragmentParts(file.Fragment, null, matrix, sun);
+                if (SubmitUnityDrawable(file.Fragment.Drawable, null, matrix))
+                    DrawUnityFragmentParts(file.Fragment, null, matrix);
             }
         }
     }
