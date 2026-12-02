@@ -10,6 +10,10 @@ public static partial class StageOneEditorCheck
     private const string VisualParity = "GTA5Unity.EditorCheck.VisualParity";
     private const string PierCheck = "GTA5Unity.EditorCheck.Pier";
     private const string PanCheck = "GTA5Unity.EditorCheck.Pan";
+    private const string RendererSwitchCheck = "GTA5Unity.EditorCheck.RendererSwitch";
+    private const string DowntownRendererSwitchCheck = "GTA5Unity.EditorCheck.DowntownRendererSwitch";
+    private const string WorldRendererSwitchCheck = "GTA5Unity.EditorCheck.WorldRendererSwitch";
+    private const string ColdLegacyRendererSwitchCheck = "GTA5Unity.EditorCheck.ColdLegacyRendererSwitch";
     private const string ParityFolder = "Builds/Verification/VisualParity";
     private const int CaptureDelaySeconds = 14;
 
@@ -45,9 +49,192 @@ public static partial class StageOneEditorCheck
     private static readonly List<double> panFrameIntervals = new();
     private static double panStart, lastPanFrame;
     private static int panFrame;
+    private static int switchPhase;
+    private static int switchFrame;
+    private static int switchView;
+    private static double switchStarted;
+    private static HashSet<YmapEntityDef> referenceSwitchEntities;
+    private static Color32[] referenceSwitchFrame;
+    private static Dictionary<uint, int> referenceSwitchSurfaces;
 
     public static void StartNativeParity() => Start(true, parity: true);
     public static void StartLegacyParity() => Start(false, parity: true);
+
+    private static void CheckColdLegacyRendererSwitch(CodeWalkerWorldView viewer)
+    {
+        if (viewer.FramesPresented == 0) return;
+        if (switchPhase == 0)
+        {
+            if (viewer.LegacyGraphicsActive)
+                throw new InvalidDataException("The legacy renderer must be cold at the start of this check.");
+            Camera.main.aspect = 16f / 9f;
+            var view = ParityViews[0];
+            Camera.main.transform.SetPositionAndRotation(view.Position, view.Rotation);
+            var renderer = (CodeWalker.Rendering.Renderer)typeof(CodeWalkerWorldView)
+                .GetField("rendererWorld", ViewerMembers).GetValue(viewer);
+            renderer.timerunning = false;
+            renderer.SetTimeOfDay(view.TimeOfDay);
+            switchStarted = EditorApplication.timeSinceStartup;
+            switchPhase++;
+            return;
+        }
+        if (switchPhase == 1)
+        {
+            if (EditorApplication.timeSinceStartup - switchStarted < 14) return;
+            referenceSwitchFrame = Capture(Camera.main, "Cold-Native-Before", "Builds/Verification/RendererSwitch");
+            typeof(CodeWalkerWorldView).GetField("unityWorldRendering", ViewerMembers).SetValue(viewer, false);
+            switchFrame = Time.frameCount;
+            switchPhase++;
+            return;
+        }
+        if (switchPhase == 2)
+        {
+            if (Time.frameCount <= switchFrame || !viewer.LegacyGraphicsActive) return;
+            Debug.Log($"RENDERER_SWITCH ColdLegacy first geometry={viewer.GeometryCount}");
+            var pixels = Capture(Camera.main, "Cold-Legacy-First", "Builds/Verification/RendererSwitch");
+            double difference = SwitchFrameDifference(pixels, referenceSwitchFrame);
+            Debug.Log($"RENDERER_SWITCH ColdLegacy first mean RGB difference={difference:F3}");
+            if (difference > 3 && viewer.GeometryCount < 100)
+                throw new InvalidDataException("Switching exposed an incomplete legacy frame.");
+            switchStarted = EditorApplication.timeSinceStartup;
+            switchPhase++;
+            return;
+        }
+        if (EditorApplication.timeSinceStartup - switchStarted < 14) return;
+        Debug.Log($"RENDERER_SWITCH ColdLegacy settled geometry={viewer.GeometryCount}");
+        Capture(Camera.main, "Cold-Legacy-Settled", "Builds/Verification/RendererSwitch");
+        Stop(0);
+    }
+
+    private static void CheckRendererSwitch(CodeWalkerWorldView viewer)
+    {
+        if (viewer.FramesPresented == 0) return;
+        var backend = typeof(CodeWalkerWorldView).GetField("unityWorldRendering", ViewerMembers);
+        var renderer = (CodeWalker.Rendering.Renderer)typeof(CodeWalkerWorldView)
+            .GetField("rendererWorld", ViewerMembers).GetValue(viewer);
+        double now = EditorApplication.timeSinceStartup;
+        bool compareWorld = SessionState.GetBool(WorldRendererSwitchCheck, false);
+        var view = ParityViews[compareWorld ? switchView : SessionState.GetBool(DowntownRendererSwitchCheck, false) ? 0 : 3];
+        if (switchPhase == 0)
+        {
+            Camera.main.aspect = 16f / 9f;
+            referenceSwitchEntities = null;
+            Camera.main.transform.SetPositionAndRotation(view.Position, view.Rotation);
+            renderer.timerunning = false;
+            renderer.SetTimeOfDay(view.TimeOfDay);
+            typeof(CodeWalkerWorldView).GetField("captureRenderedEntities", ViewerMembers).SetValue(viewer, true);
+            switchPhase++;
+            switchStarted = now;
+            switchFrame = viewer.FramesPresented;
+            return;
+        }
+
+        double delay = switchPhase == 2 ? 0 : switchPhase == 4 ? 3 : 14;
+        if (now - switchStarted < delay || viewer.FramesPresented <= switchFrame) return;
+        var entities = new HashSet<YmapEntityDef>();
+        foreach (var draw in renderer.RenderedDrawables)
+            if (draw.Entity != null) entities.Add(draw.Entity);
+        string label = switchPhase switch
+        {
+            1 => "Legacy",
+            2 => "Native-First",
+            3 => "Native-Settled",
+            _ => "Legacy-Return"
+        };
+        int grass = viewer.UnityGrassInstanceCount;
+        int treeLods = viewer.UnityTreeLodDrawCount;
+        if (!(bool)backend.GetValue(viewer))
+        {
+            grass = 0;
+            foreach (var batch in renderer.shaders.RenderInstBatches) grass += batch.Batch.InstanceCount;
+            treeLods = 0;
+            foreach (var bucket in renderer.shaders.RenderBuckets)
+                foreach (var batch in bucket.TreesLodBatches)
+                    treeLods += batch.Geometries.Count;
+        }
+        int shared = 0;
+        if (referenceSwitchEntities != null)
+            foreach (var entity in entities)
+                if (referenceSwitchEntities.Contains(entity)) shared++;
+        Debug.Log($"RENDERER_SWITCH {view.Name} {label} entities={entities.Count} shared={shared} grass={grass} treeLodSurfaces={treeLods}");
+        if (switchPhase == 3)
+        {
+            LogSwitchEntityDifferences("LegacyOnly", referenceSwitchEntities, entities);
+            LogSwitchEntityDifferences("NativeOnly", entities, referenceSwitchEntities);
+            var nativeSurfaces = (Dictionary<uint, int>)typeof(CodeWalkerWorldView)
+                .GetField("capturedUnitySurfaces", ViewerMembers).GetValue(viewer);
+            var shaders = new HashSet<uint>(referenceSwitchSurfaces.Keys);
+            shaders.UnionWith(nativeSurfaces.Keys);
+            foreach (uint shader in shaders)
+            {
+                referenceSwitchSurfaces.TryGetValue(shader, out int legacyCount);
+                nativeSurfaces.TryGetValue(shader, out int nativeCount);
+                if (legacyCount != nativeCount)
+                    Debug.Log($"RENDERER_SWITCH SurfaceDiff {new MetaHash(shader)} legacy={legacyCount} native={nativeCount}");
+            }
+        }
+        var pixels = Capture(Camera.main, compareWorld ? view.Name + "-" + label : label, "Builds/Verification/RendererSwitch");
+        if (switchPhase == 1) referenceSwitchFrame = pixels;
+        if (switchPhase == 2)
+        {
+            double mean = SwitchFrameDifference(pixels, referenceSwitchFrame);
+            Debug.Log($"RENDERER_SWITCH First-frame mean RGB difference={mean:F3}");
+            if (entities.Count < referenceSwitchEntities.Count / 2 && mean > 3)
+                throw new InvalidDataException("Switching exposed an incomplete native frame.");
+        }
+        if (switchPhase == 4)
+        {
+            if (viewer.UnityWorldDrawCount != 0 || entities.Count == 0)
+                throw new InvalidDataException("Legacy rendering did not resume after switching back.");
+            if (compareWorld && ++switchView < 4)
+            {
+                switchPhase = 0;
+                return;
+            }
+            Stop(0);
+            return;
+        }
+        if (switchPhase == 1)
+        {
+            referenceSwitchEntities = entities;
+            referenceSwitchSurfaces = new Dictionary<uint, int>();
+            foreach (var bucket in renderer.shaders.RenderBuckets)
+                foreach (var batch in bucket.Batches.Values)
+                {
+                    uint shader = batch.Key.ShaderFile.Hash;
+                    referenceSwitchSurfaces.TryGetValue(shader, out int count);
+                    referenceSwitchSurfaces[shader] = count + batch.Geometries.Count;
+                }
+            backend.SetValue(viewer, true);
+        }
+        if (switchPhase == 3) backend.SetValue(viewer, false);
+        switchPhase++;
+        switchStarted = now;
+        switchFrame = viewer.FramesPresented;
+    }
+
+    private static double SwitchFrameDifference(Color32[] current, Color32[] reference)
+    {
+        long difference = 0;
+        for (int i = 0; i < current.Length; i += 16)
+            difference += Math.Abs(current[i].r - reference[i].r) + Math.Abs(current[i].g - reference[i].g) +
+                Math.Abs(current[i].b - reference[i].b);
+        return difference / ((current.Length / 16) * 3.0);
+    }
+
+    private static void LogSwitchEntityDifferences(string label, HashSet<YmapEntityDef> from, HashSet<YmapEntityDef> other)
+    {
+        int count = 0;
+        foreach (var entity in from)
+        {
+            if (other.Contains(entity)) continue;
+            if (++count > 40) continue;
+            var position = entity.Position;
+            var screen = Camera.main.WorldToViewportPoint(new Vector3(position.X, position.Z, position.Y));
+            Debug.Log($"RENDERER_SWITCH {label} {entity.Archetype?.Name} {entity._CEntityDef.lodLevel} screen={screen} world={position}");
+        }
+        Debug.Log($"RENDERER_SWITCH {label} total={count}");
+    }
 
     private static void CheckPan(CodeWalkerWorldView viewer, bool native)
     {

@@ -15,6 +15,9 @@ public sealed partial class CodeWalkerWorldView
         public bool[] SkinSurfaces;
         public readonly Dictionary<uint, (CodeWalker.Rendering.Renderable Pose, CodeWalker.Rendering.RenderableGeometry[] Surfaces)> Animations = new();
         public TextureBase[] Diffuse;
+        public bool[] DistanceMaps;
+        public Vector4[] TreeNormals;
+        public Vector4[] TreeParameters;
         public TextureBase[] DiffuseOverlay;
         public TextureBase[] TintPalette;
         public byte[] TintMode;
@@ -50,6 +53,10 @@ public sealed partial class CodeWalkerWorldView
     public int UnityNormalMappedDrawCount { get; private set; }
 
     public int UnityWorldDrawCount { get; private set; }
+    public int UnityTreeLodDrawCount { get; private set; }
+#if UNITY_EDITOR
+    private readonly Dictionary<uint, int> capturedUnitySurfaces = new();
+#endif
 
     private void DrawUnityWorld()
     {
@@ -65,6 +72,8 @@ public sealed partial class CodeWalkerWorldView
             unityWorldCommands = new CommandBuffer { name = "CodeWalker Unity world meshes" };
             unityShadowCommands = new CommandBuffer { name = "CodeWalker Unity directional shadows" };
             unityCamera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, unityShadowCommands);
+            unityFarShadowCommands = new CommandBuffer { name = "CodeWalker Unity distant shadows" };
+            unityCamera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, unityFarShadowCommands);
             unityCamera.AddCommandBuffer(CameraEvent.BeforeForwardOpaque, unityWorldCommands);
         }
 
@@ -73,6 +82,10 @@ public sealed partial class CodeWalkerWorldView
         unityWorldCommands.Clear();
         UnityWorldDrawCount = UnityTexturedDrawCount = UnityTerrainDrawCount = UnityWaterDrawCount = 0;
         UnityGrassInstanceCount = 0;
+        UnityTreeLodDrawCount = 0;
+#if UNITY_EDITOR
+        if (captureRenderedEntities) capturedUnitySurfaces.Clear();
+#endif
         UnityOverlayDrawCount = 0;
         UnityTransparentDrawCount = 0;
         UnityCloudDrawCount = 0;
@@ -130,7 +143,8 @@ public sealed partial class CodeWalkerWorldView
             var entities = rendererWorld.UpdateWorldLod(visibleMaps);
             BindUnityLocalLights(camera, entities);
             DrawUnityWorldEntities(entities, sun);
-            if (rendererWorld.rendergrass) DrawUnityGrass(sun);
+            if (rendererWorld.rendergrass &&
+                rendererWorld.renderworldMaxLOD == rage__eLodType.LODTYPES_DEPTH_ORPHANHD) DrawUnityGrass(sun);
             if (rendererWorld.rendercars) DrawUnityCarGenerators(sun);
             DrawUnityWater(camera, sun);
         }
@@ -207,6 +221,7 @@ public sealed partial class CodeWalkerWorldView
     }
 
     private readonly HashSet<YmapEntityDef> unityStreamingParents = new();
+    private bool UnityWorldMeshesReady { get; set; }
 
     private void DrawUnityWorldEntities(IReadOnlyList<YmapEntityDef> entities, Vector3 sun)
     {
@@ -230,9 +245,15 @@ public sealed partial class CodeWalkerWorldView
                 if (GetUnityMeshEntry(fallback)?.Mesh != null) unityStreamingParents.Add(parent);
             }
         }
-        foreach (var parent in unityStreamingParents) DrawUnityEntity(parent, sun);
+        int requested = 0, submitted = 0;
         foreach (var entity in entities)
-            if (entity.Parent == null || !unityStreamingParents.Contains(entity.Parent)) DrawUnityEntity(entity, sun);
+        {
+            if (entity.Archetype == null || !rendererWorld.RenderIsEntityFinalRender(entity)) continue;
+            if (!entity.IsMlo) requested++;
+            if (DrawUnityEntity(entity, sun) && !entity.IsMlo) submitted++;
+        }
+        foreach (var parent in unityStreamingParents) DrawUnityEntity(parent, sun);
+        UnityWorldMeshesReady = requested > 0 && submitted * 100 >= requested * 95;
     }
 
     private bool DrawUnityEntity(YmapEntityDef entity, Vector3 sun)
@@ -261,7 +282,7 @@ public sealed partial class CodeWalkerWorldView
         if (cloth != null && cloth != drawable)
             submittedDrawable |= SubmitUnityDrawable(cloth, archetype, matrix, sun, tintIndex: tintIndex);
         if (!submittedDrawable) return false;
-        if (selectRequested)
+        if (TrackRenderedEntities)
             rendererWorld.RenderedDrawables.Add(new CodeWalker.Rendering.RenderedDrawable
                 { Drawable = drawable, Archetype = archetype, Entity = entity });
         return true;
@@ -274,17 +295,35 @@ public sealed partial class CodeWalkerWorldView
         if (entry?.Mesh == null) return false;
         var animatedSurfaces = instanceCount == 0 ? EvaluateUnityAnimation(drawable, archetype, entry) : null;
         int frame = Time.frameCount;
+        bool submitted = false;
         for (int surface = 0; surface < entry.Diffuse.Length; surface++)
         {
             if (entry.Proxies[surface] && !rendererWorld.renderproxies) continue;
             var texture = GetUnityDiffuse(drawable, archetype, entry.Diffuse[surface], frame);
+            bool treeBillboard = entry.TreeNormals[surface].w > 0;
+            if ((entry.DistanceMaps[surface] || treeBillboard) && texture == null) continue;
             var kind = entry.SurfaceKinds[surface];
             if (kind == UnitySurfaceKind.NightOnly && !rendererWorld.timecycle.IsNightTime) continue;
+            submitted = true;
+#if UNITY_EDITOR
+            if (captureRenderedEntities && instanceCount == 0)
+            {
+                uint shader = entry.Geometries[surface].Shader?.FileName.Hash ?? 0;
+                capturedUnitySurfaces.TryGetValue(shader, out int count);
+                capturedUnitySurfaces[shader] = count + 1;
+            }
+#endif
             bool waterSurface = kind is UnitySurfaceKind.Water or UnitySurfaceKind.WaterFoam;
             bool transparent = instanceCount == 0 && kind is UnitySurfaceKind.Glass or UnitySurfaceKind.Decal or UnitySurfaceKind.Alpha;
             bool deferSurface = transparent || waterSurface;
             var properties = deferSurface ? GetDeferredProperties() : unitySurfaceProperties;
             properties.Clear();
+            properties.SetFloat("_WorldDistanceMap", entry.DistanceMaps[surface] ? 1 : 0);
+            if (treeBillboard)
+            {
+                properties.SetVector("_WorldTreeNormal", entry.TreeNormals[surface]);
+                properties.SetVector("_WorldTreeParams", entry.TreeParameters[surface]);
+            }
             var surfaceMatrix = matrix;
             var animated = animatedSurfaces?[surface];
             if (animated?.Owner is { IsSkinMesh: false } model)
@@ -384,11 +423,12 @@ public sealed partial class CodeWalkerWorldView
             {
                 unityWorldCommands.DrawMesh(entry.Mesh, surfaceMatrix, unityWorldMaterial, surface,
                     entry.Cutout[surface] ? 15 : 0, properties);
-                if (!entry.Lines[surface]) SubmitUnityShadow(entry.Mesh, surfaceMatrix, surface);
+                if (!entry.Lines[surface] && !treeBillboard) SubmitUnityShadow(entry.Mesh, surfaceMatrix, surface);
             }
             UnityWorldDrawCount++;
+            if (treeBillboard) UnityTreeLodDrawCount++;
         }
-        return true;
+        return submitted;
     }
 
     private CodeWalker.Rendering.RenderableGeometry[] EvaluateUnityAnimation(DrawableBase drawable, Archetype archetype, UnityMeshEntry entry)
@@ -541,7 +581,8 @@ public sealed partial class CodeWalkerWorldView
         visibleGrass.Clear();
         foreach (var map in visibleMaps.Values)
         {
-            if (map.GrassInstanceBatches == null) continue;
+            if (map.GrassInstanceBatches == null ||
+                (viewMode == ViewMode.World && !rendererWorld.RenderWorldYmapIsVisible(map))) continue;
             foreach (var batch in map.GrassInstanceBatches)
             {
                 if (batch.Archetype == null || batch.Instances == null) continue;
@@ -560,7 +601,6 @@ public sealed partial class CodeWalkerWorldView
         var wind = rendererWorld.CurrentWindVector;
         foreach (var item in visibleGrass)
         {
-            if (UnityGrassInstanceCount >= 24000) return;
             var batch = item.Batch;
             var archetype = batch.Archetype;
             var drawable = source.Cache.TryGetDrawable(archetype);
@@ -577,9 +617,6 @@ public sealed partial class CodeWalkerWorldView
                 if (scale <= 0) continue;
                 var worldPosition = batch.AABBMin + new DxVector(
                     boundsSize.X * p.u0, boundsSize.Y * p.u1, boundsSize.Z * p.u2) / 65535f;
-                var relative = worldPosition - camera.Position;
-                float radius = Mathf.Max(2, archetype.BSRadius * scale * 2);
-                if (!camera.ViewFrustum.ContainsSphereNoClipNoOpt(ref relative, radius)) continue;
                 var position = ToUnity(worldPosition);
                 float normalX = instance.NormalX * (2f / 255) - 1;
                 float normalZ = instance.NormalY * (2f / 255) - 1;
@@ -594,11 +631,10 @@ public sealed partial class CodeWalkerWorldView
                     Quaternion.Euler(0, -(ordinal & 7) * 45, 0), Vector3.one * scale);
                 var tint = instance.Color;
                 grassColors[count++] = new Vector4(tint.b0 / 255f, tint.b1 / 255f, tint.b2 / 255f, 1);
-                if (count != grassMatrices.Length && UnityGrassInstanceCount + count < 24000) continue;
+                if (count != grassMatrices.Length) continue;
                 if (SubmitUnityDrawable(drawable, archetype, Matrix4x4.identity, sun, count))
                     UnityGrassInstanceCount += count;
                 count = 0;
-                if (UnityGrassInstanceCount >= 24000) return;
             }
             if (count > 0 && SubmitUnityDrawable(drawable, archetype, Matrix4x4.identity, sun, count))
                 UnityGrassInstanceCount += count;
@@ -747,6 +783,9 @@ public sealed partial class CodeWalkerWorldView
         var lines = new List<bool>();
         var skinSurfaces = new List<bool>();
         var diffuse = new List<TextureBase>();
+        var distanceMaps = new List<bool>();
+        var treeNormals = new List<Vector4>();
+        var treeParameters = new List<Vector4>();
         var geometries = new List<DrawableGeometry>();
         var diffuseOverlays = new List<TextureBase>();
         var tintPalettes = new List<TextureBase>();
@@ -773,6 +812,8 @@ public sealed partial class CodeWalkerWorldView
                     (data.Info.Flags & 1) == 0 || data.Info.GetComponentType((int)VertexSemantics.Position) != VertexComponentType.Float3 ||
                     data.VertexStride <= 0 || data.VertexCount > data.VertexBytes.Length / data.VertexStride) continue;
                 var terrainSurface = FindTerrain(geometry);
+                uint shaderFile = geometry.Shader?.FileName.Hash ?? 0;
+                bool treeBillboard = shaderFile == 4113118754; // trees_lod2.sps
                 int weightsChannel = (int)VertexSemantics.BlendWeights;
                 int indicesChannel = (int)VertexSemantics.BlendIndices;
                 bool hasSkin = (data.Info.Flags & (1u << weightsChannel)) != 0 &&
@@ -822,7 +863,14 @@ public sealed partial class CodeWalkerWorldView
                     layerCoordinates.Add(maskType == VertexComponentType.Nothing
                         ? (terrainSurface == null ? uv : new Vector2(0.5f, 0.5f))
                         : ReadUnityUv(data, vertex, maskChannel, maskType));
-                    if (terrainSurface == null)
+                    if (treeBillboard)
+                    {
+                        int sizeChannel = (int)VertexSemantics.TexCoord2;
+                        var size = (data.Info.Flags & (1u << sizeChannel)) == 0 ? Vector2.zero :
+                            ReadUnityUv(data, vertex, sizeChannel, data.Info.GetComponentType(sizeChannel));
+                        terrainWeights.Add(new Vector4(size.x, size.y, 0, 0));
+                    }
+                    else if (terrainSurface == null)
                     {
                         terrainWeights.Add(new Vector4(0, 0, 0, light.A / 255f));
                     }
@@ -851,7 +899,6 @@ public sealed partial class CodeWalkerWorldView
                 }
                 var indices = new List<int>();
                 int count = (int)Math.Min((uint)geometryIndices.Length, geometry.IndicesCount);
-                uint shaderFile = geometry.Shader?.FileName.Hash ?? 0;
                 bool lineList = shaderFile == 3854885487; // cable.sps
                 int primitiveSize = lineList ? 2 : 3;
                 for (int index = 0; index + primitiveSize <= count; index += primitiveSize)
@@ -874,10 +921,15 @@ public sealed partial class CodeWalkerWorldView
                 skinSurfaces.Add(hasSkin);
                 geometries.Add(geometry);
                 proxies.Add((model.RenderMaskFlags & 1) == 0);
-                var materialColour = FindDiffuse(geometry);
+                var distanceMap = FindMaterialTexture(geometry, ShaderParamNames.distanceMapSampler);
+                var materialColour = distanceMap ?? FindDiffuse(geometry);
                 if (materialColour == null && shaderFile is 1077877097 or 1471966282 or 3053856997 or 3066724854)
                     materialColour = FindMaterialTexture(geometry, ShaderParamNames.FoamSampler);
                 diffuse.Add(materialColour);
+                distanceMaps.Add(distanceMap != null);
+                var treeNormal = treeBillboard ? FindMaterialVector(geometry, ShaderParamNames.treeLod2Normal) : default;
+                treeNormals.Add(new Vector4(treeNormal.X, treeNormal.Z, treeNormal.Y, treeBillboard ? 1 : 0));
+                treeParameters.Add(treeBillboard ? ToShaderVector(FindMaterialVector(geometry, ShaderParamNames.treeLod2Params)) : default);
                 diffuseOverlays.Add(FindMaterialTexture(geometry, ShaderParamNames.DiffuseSampler2));
                 tintPalettes.Add(FindMaterialTexture(geometry, ShaderParamNames.TintPaletteSampler));
                 tintModes.Add(geometry.Shader?.FileName.Hash switch
@@ -934,7 +986,8 @@ public sealed partial class CodeWalkerWorldView
         mesh.SetTangents(tangents);
         mesh.UploadMeshData(true);
         return new UnityMeshEntry { Mesh = mesh, Geometries = geometries.ToArray(), Lines = lines.ToArray(), SkinSurfaces = skinSurfaces.ToArray(),
-            Diffuse = diffuse.ToArray(), Cutout = cutout.ToArray(), WindGrass = windGrass,
+            Diffuse = diffuse.ToArray(), DistanceMaps = distanceMaps.ToArray(), Cutout = cutout.ToArray(), WindGrass = windGrass,
+            TreeNormals = treeNormals.ToArray(), TreeParameters = treeParameters.ToArray(),
             WindDeformation = windDeformation.ToArray(),
             WaterShaderModes = waterShaderModes.ToArray(),
             Terrain = terrain.ToArray(), SurfaceKinds = surfaceKinds.ToArray(), NormalMaps = normalMaps.ToArray(),
@@ -961,6 +1014,7 @@ public sealed partial class CodeWalkerWorldView
     {
         unityWorldCommands?.Clear();
         unityShadowCommands?.Clear();
+        unityFarShadowCommands?.Clear();
         UnityWaterDrawCount = 0;
         UnityGrassInstanceCount = 0;
         UnityWorldDrawCount = UnityTexturedDrawCount = UnityTerrainDrawCount = UnityWaterDrawCount = 0;
@@ -1136,6 +1190,15 @@ public sealed partial class CodeWalkerWorldView
             }
         }
         return fallback;
+    }
+
+    private static SharpDX.Vector4 FindMaterialVector(DrawableGeometry geometry, ShaderParamNames parameter)
+    {
+        var list = geometry.Shader?.ParametersList;
+        if (list?.Hashes == null || list.Parameters == null) return default;
+        int index = Array.IndexOf(list.Hashes, (MetaName)parameter);
+        return index >= 0 && index < list.Parameters.Length && list.Parameters[index]?.Data is SharpDX.Vector4 vector
+            ? vector : default;
     }
 
     private static TextureBase FindMaterialTexture(DrawableGeometry geometry, ShaderParamNames sampler)

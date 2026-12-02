@@ -37,6 +37,27 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
     private Action pendingWorldReload;
     private bool reportedFailure;
     [SerializeField] private bool unityWorldRendering;
+    private bool requestedNativeLastFrame;
+    private bool legacyFrameAvailable;
+    private int legacyGrassInstances;
+    private float nativeHandoffDeadline;
+    private float legacyHandoffDeadline;
+    private int legacyHandoffGeometryTarget;
+    private RenderTexture nativeHandoffFrame;
+#if UNITY_EDITOR
+    private bool captureRenderedEntities;
+#endif
+
+    private bool TrackRenderedEntities
+    {
+        get
+        {
+#if UNITY_EDITOR
+            if (captureRenderedEntities) return true;
+#endif
+            return selectRequested;
+        }
+    }
 
     public int FramesPresented { get; private set; }
     public int GeometryCount => rendererWorld?.shaders?.RenderedGeometries ?? 0;
@@ -191,16 +212,31 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
             rendererWorld.Update(elapsed, mouseX, mouseY);
             if (unityWorldRendering)
             {
+                if (legacyFrameAvailable) ReleaseNativeHandoffFrame();
+                if (!requestedNativeLastFrame && legacyFrameAvailable && viewMode == ViewMode.World)
+                    nativeHandoffDeadline = Time.realtimeSinceStartup + 8;
+                requestedNativeLastFrame = true;
                 DrawUnityWorld();
+                if (nativeHandoffDeadline > 0 && ((UnityWorldMeshesReady &&
+                    UnityGrassInstanceCount * 100 >= legacyGrassInstances * 95) ||
+                    Time.realtimeSinceStartup >= nativeHandoffDeadline || viewMode != ViewMode.World))
+                    nativeHandoffDeadline = 0;
                 return;
             }
+            if (requestedNativeLastFrame && nativeHandoffFrame != null)
+            {
+                legacyHandoffDeadline = Time.realtimeSinceStartup + 8;
+                legacyHandoffGeometryTarget = Mathf.Max(1, UnityWorldDrawCount * 9 / 10);
+            }
+            requestedNativeLastFrame = false;
+            nativeHandoffDeadline = 0;
             StopUnityWorld();
             EnsureLegacyGraphics();
             var context = graphics.context;
             graphics.SetDefaultRenderTarget(context);
             rendererWorld.BeginRender(context);
             rendererWorld.RenderSkyAndClouds();
-            rendererWorld.RenderedDrawablesListEnable = selectRequested;
+            rendererWorld.RenderedDrawablesListEnable = TrackRenderedEntities;
             RenderViewMode();
             rendererWorld.RenderQueued();
             if (rendererWorld.boundsmode != BoundsShaderMode.None)
@@ -208,13 +244,50 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
             DrawSelectionBounds();
             rendererWorld.RenderFinalPass();
             rendererWorld.EndRender();
-            if (graphics.Publish() && GeometryCount > 0) FramesPresented++;
+            if (graphics.Publish() && GeometryCount > 0)
+            {
+                legacyFrameAvailable = true;
+                legacyGrassInstances = 0;
+                foreach (var batch in rendererWorld.shaders.RenderInstBatches)
+                    legacyGrassInstances += batch.Batch.InstanceCount;
+                FramesPresented++;
+                if (GeometryCount >= legacyHandoffGeometryTarget || Time.realtimeSinceStartup >= legacyHandoffDeadline)
+                    ReleaseNativeHandoffFrame();
+            }
         }
         catch (Exception error) { failure = error.ToString(); }
     }
 
     private void OnRenderImage(RenderTexture sourceImage, RenderTexture destination)
     {
+        if (unityWorldRendering && !legacyFrameAvailable && UnityWorldDrawCount > 0 && viewMode == ViewMode.World)
+        {
+            if (nativeHandoffFrame == null || nativeHandoffFrame.width != sourceImage.width ||
+                nativeHandoffFrame.height != sourceImage.height)
+            {
+                if (nativeHandoffFrame != null)
+                {
+                    nativeHandoffFrame.Release();
+                    Destroy(nativeHandoffFrame);
+                }
+                nativeHandoffFrame = new RenderTexture(sourceImage.width, sourceImage.height, 0, RenderTextureFormat.ARGB32)
+                    { name = "CodeWalker renderer handoff", filterMode = FilterMode.Bilinear };
+            }
+            if (rendererWorld.NativeHdr) PresentUnityHdr(sourceImage, nativeHandoffFrame);
+            else Graphics.Blit(sourceImage, nativeHandoffFrame);
+            Graphics.Blit(nativeHandoffFrame, destination);
+            return;
+        }
+        if (!unityWorldRendering && nativeHandoffFrame != null)
+        {
+            Graphics.Blit(nativeHandoffFrame, destination);
+            return;
+        }
+        if (unityWorldRendering && nativeHandoffDeadline > 0 && graphics != null && presentation != null)
+        {
+            PresentLegacyFrame(sourceImage, destination);
+            return;
+        }
         if (unityWorldRendering && rendererWorld?.NativeHdr == true)
         {
             PresentUnityHdr(sourceImage, destination);
@@ -225,9 +298,22 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
             Graphics.Blit(sourceImage, destination);
             return;
         }
+        PresentLegacyFrame(sourceImage, destination);
+    }
+
+    private void PresentLegacyFrame(RenderTexture sourceImage, RenderTexture destination)
+    {
         float ratio = ((float)sourceImage.width / sourceImage.height) / ((float)Width / Height);
         presentation.SetVector("_UvScale", new Vector4(Mathf.Max(1, ratio), Mathf.Max(1, 1 / ratio), 0, 0));
         Graphics.Blit(graphics.OutputTexture, destination, presentation);
+    }
+
+    private void ReleaseNativeHandoffFrame()
+    {
+        if (nativeHandoffFrame == null) return;
+        nativeHandoffFrame.Release();
+        Destroy(nativeHandoffFrame);
+        nativeHandoffFrame = null;
     }
 
     private void PresentUnityHdr(RenderTexture sourceImage, RenderTexture destination)
@@ -267,6 +353,7 @@ public sealed partial class CodeWalkerWorldView : MonoBehaviour
 
     private void OnDisable()
     {
+        ReleaseNativeHandoffFrame();
         DisposeUnityWorld();
         cancellation?.Cancel();
         loader?.GetAwaiter().GetResult();

@@ -10,6 +10,7 @@ Shader "Hidden/CodeWalker/UnityWorld"
         CGINCLUDE
         #include "UnityCG.cginc"
         float3 _CodeWalkerShadowOrigin, _CodeWalkerShadowRight, _CodeWalkerShadowUp, _CodeWalkerShadowDepth;
+        float3 _CodeWalkerFarShadowOrigin, _CodeWalkerFarShadowRight, _CodeWalkerFarShadowUp, _CodeWalkerFarShadowDepth;
         float3 ShadowSpace(float3 world)
         {
             float3 offset = world - _CodeWalkerShadowOrigin;
@@ -62,6 +63,8 @@ Shader "Hidden/CodeWalker/UnityWorld"
             float4x4 _WorldSkinBones[256];
             float4 _CodeWalkerWind;
             float _GrassTintEnabled;
+            float _WorldDistanceMap;
+            float4 _WorldTreeNormal, _WorldTreeParams;
             float3 _SunDirection;
             float3 _SunColour, _AmbientLight, _AmbientNaturalUp, _AmbientNaturalDown;
             float _CodeWalkerNativeHdr;
@@ -141,6 +144,20 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 output.weights = input.weights;
                 output.vertexLighting = input.vertexLighting;
                 output.tint = 1;
+                if (_WorldTreeNormal.w > 0.5)
+                {
+                    float3 scale = float3(length(unity_ObjectToWorld._m00_m10_m20),
+                        length(unity_ObjectToWorld._m01_m11_m21), length(unity_ObjectToWorld._m02_m12_m22));
+                    output.world = mul(unity_ObjectToWorld, float4(input.vertex.xyz / max(scale, 0.001), 1)).xyz;
+                    float3 direction = normalize(output.world - _CodeWalkerWorldEye);
+                    float3 side = normalize(cross(_WorldTreeNormal.xyz, direction));
+                    float2 corner = _WorldTreeParams.xy * (0.5 - input.uv) * input.weights.xy;
+                    output.world += side * corner.x + _WorldTreeNormal.xyz * corner.y;
+                    output.position = UnityWorldToClipPos(output.world);
+                    output.normal = normalize(_CodeWalkerWorldEye - output.world);
+                    output.uv = input.maskUv;
+                    output.vertexLighting = float4(1, 0, 0, 1);
+                }
                 #ifdef UNITY_INSTANCING_ENABLED
                     output.tint = lerp(1, UNITY_ACCESS_INSTANCED_PROP(Grass, _GrassTint).rgb, _GrassTintEnabled);
                     if (_GrassTintEnabled > 0.5)
@@ -152,22 +169,42 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 return output;
             }
 
-            float GetWorldShadow(float3 world, float3 normal)
+            sampler2D _CodeWalkerFarShadowMap;
+
+            float SampleShadowMap(sampler2D shadowMap, float3 light, float bias)
             {
-                if (_CodeWalkerShadows < 0.5) return 1;
-                float3 light = ShadowSpace(world + normal * 0.55);
                 if (max(abs(light.x), abs(light.y)) > 0.99 || light.z <= 0 || light.z >= 1) return 1;
                 float2 uv = light.xy * 0.5 + 0.5;
                 #if UNITY_UV_STARTS_AT_TOP
                     uv.y = 1 - uv.y;
                 #endif
                 const float tap = 0.5 / 1024;
-                float depth = light.z - 0.00055;
-                float lightCount = step(depth, tex2D(_CodeWalkerShadowMap, uv + float2(-tap, -tap)).r)
-                    + step(depth, tex2D(_CodeWalkerShadowMap, uv + float2(-tap, tap)).r)
-                    + step(depth, tex2D(_CodeWalkerShadowMap, uv + float2(tap, -tap)).r)
-                    + step(depth, tex2D(_CodeWalkerShadowMap, uv + float2(tap, tap)).r);
-                return lerp(1, lightCount * 0.25, 1 - smoothstep(0.87, 0.99, max(abs(light.x), abs(light.y))));
+                float depth = light.z - bias;
+                float lightCount = step(depth, tex2D(shadowMap, uv + float2(-tap, -tap)).r)
+                    + step(depth, tex2D(shadowMap, uv + float2(-tap, tap)).r)
+                    + step(depth, tex2D(shadowMap, uv + float2(tap, -tap)).r)
+                    + step(depth, tex2D(shadowMap, uv + float2(tap, tap)).r);
+                return lightCount * 0.25;
+            }
+
+            float ShadowCoverage(float3 light)
+            {
+                return (1 - smoothstep(0.87, 0.99, max(abs(light.x), abs(light.y)))) *
+                    smoothstep(0, 0.03, light.z) * (1 - smoothstep(0.97, 1, light.z));
+            }
+
+            float GetWorldShadow(float3 world, float3 normal)
+            {
+                if (_CodeWalkerShadows < 0.5) return 1;
+                float3 nearLight = ShadowSpace(world + normal * 0.55);
+                float nearCoverage = ShadowCoverage(nearLight);
+                if (nearCoverage >= 1) return SampleShadowMap(_CodeWalkerShadowMap, nearLight, 0.00055);
+                float3 offset = world + normal * 1.5 - _CodeWalkerFarShadowOrigin;
+                float3 farLight = float3(dot(offset, _CodeWalkerFarShadowRight), dot(offset, _CodeWalkerFarShadowUp),
+                    dot(offset, _CodeWalkerFarShadowDepth));
+                float farShadow = lerp(1, SampleShadowMap(_CodeWalkerFarShadowMap, farLight, 0.00055),
+                    ShadowCoverage(farLight));
+                return lerp(farShadow, SampleShadowMap(_CodeWalkerShadowMap, nearLight, 0.00055), nearCoverage);
             }
 
             float4 Frag(Output input) : SV_Target
@@ -204,7 +241,10 @@ Shader "Hidden/CodeWalker/UnityWorld"
                     diffuse = lerp(a, b, terrainWeights.y);
                 }
                 diffuse.rgb *= tintValue;
-                if (_Cutout > 0.5) clip(diffuse.a - (_GrassTintEnabled > 0.5 ? 0.001 : 0.33));
+                if (_WorldDistanceMap > 0.5)
+                    diffuse = float4(diffuse.rgb * 2, dot(diffuse.rgb, float3(1, 1, 1)) - 1);
+                if (_Cutout > 0.5) clip(diffuse.a - (_WorldTreeNormal.w > 0.5 ? 0.25 :
+                    (_GrassTintEnabled > 0.5 ? 0.001 : 0.33)));
                 float3 normal = normalize(input.normal);
                 if ((_WorldNormalEncoding > 0.5 || _TerrainNormalEnabled > 0.5) && abs(input.tangent.w) > 0.1)
                 {
@@ -230,7 +270,8 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 float3 direct = _SunColour * saturate(dot(normal, sun)) * shadow;
                 float4 surfaceSpecular = _WorldSpecularEnabled > 0.5 ? tex2D(_WorldSpecularMap, input.uv) : 0.1;
                 surfaceSpecular.rg *= surfaceSpecular.rg;
-                float specularStrength = saturate(sqrt(max(0, _WorldMaterialResponse.y * dot(surfaceSpecular.rgb, _WorldSpecularMask))));
+                float specularStrength = _WorldTreeNormal.w > 0.5 ? 0 :
+                    saturate(sqrt(max(0, _WorldMaterialResponse.y * dot(surfaceSpecular.rgb, _WorldSpecularMask))));
                 float3 reflection = reflect(normalize(input.world - _CodeWalkerWorldEye), normal);
                 float3 specular = _SunColour * (0.00006 * (exp(saturate(dot(reflection, sun)) * 10) - 1) *
                     specularStrength) * shadow;
@@ -270,7 +311,7 @@ Shader "Hidden/CodeWalker/UnityWorld"
                 float alpha = _WorldAlphaMode > 0.5 ? saturate(diffuse.a) * input.weights.w : 1;
                 if (_GrassTintEnabled > 0.5)
                 {
-                    alpha = saturate(diffuse.a * 7) * input.weights.w;
+                    alpha = saturate(diffuse.a * (_WorldDistanceMap > 0.5 ? 1 : 7)) * input.weights.w;
                     clip(alpha - 0.001);
                 }
                 return float4(lit * lerp(1, float3(0.93, 0.90, 0.79), daylight), alpha);
@@ -516,7 +557,12 @@ Shader "Hidden/CodeWalker/UnityWorld"
             }
             float4 FragShadow(ShadowOutput input) : SV_Target
             {
-                if (_Cutout > 0.5) clip(tex2D(_MainTex, input.uv).a - 0.33);
+                if (_Cutout > 0.5)
+                {
+                    float4 texel = tex2D(_MainTex, input.uv);
+                    float alpha = _WorldDistanceMap > 0.5 ? dot(texel.rgb, float3(1, 1, 1)) - 1 : texel.a;
+                    clip(alpha - 0.33);
+                }
                 return input.depth;
             }
             ENDCG

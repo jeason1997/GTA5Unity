@@ -48,6 +48,30 @@ public static partial class StageOneEditorCheck
 
     public static void StartNativeSky() => Start(true, true);
     public static void StartLegacySky() => Start(false, true);
+    public static void StartRendererSwitch()
+    {
+        Start(false, parity: true);
+        SessionState.SetBool(RendererSwitchCheck, true);
+    }
+
+    public static void StartDowntownRendererSwitch()
+    {
+        StartRendererSwitch();
+        SessionState.SetBool(DowntownRendererSwitchCheck, true);
+    }
+
+    public static void StartWorldRendererSwitch()
+    {
+        StartDowntownRendererSwitch();
+        SessionState.SetBool(WorldRendererSwitchCheck, true);
+        SessionState.SetFloat(Deadline, (float)EditorApplication.timeSinceStartup + 320);
+    }
+
+    public static void StartColdLegacyRendererSwitch()
+    {
+        Start(true, parity: true);
+        SessionState.SetBool(ColdLegacyRendererSwitchCheck, true);
+    }
     public static void StartNativePan() => StartPan(true);
     public static void StartLegacyPan() => StartPan(false);
     private static void StartPan(bool native)
@@ -79,6 +103,10 @@ public static partial class StageOneEditorCheck
         SessionState.SetBool(VisualParity, parity);
         SessionState.SetBool(PierCheck, false);
         SessionState.SetBool(PanCheck, false);
+        SessionState.SetBool(RendererSwitchCheck, false);
+        SessionState.SetBool(DowntownRendererSwitchCheck, false);
+        SessionState.SetBool(WorldRendererSwitchCheck, false);
+        SessionState.SetBool(ColdLegacyRendererSwitchCheck, false);
         SessionState.SetFloat(Deadline, (float)EditorApplication.timeSinceStartup + (native ? 340 : 240));
         EditorApplication.EnterPlaymode();
     }
@@ -104,6 +132,16 @@ public static partial class StageOneEditorCheck
             bool native = SessionState.GetBool(Native, false);
             if (SessionState.GetBool(VisualParity, false))
             {
+                if (SessionState.GetBool(ColdLegacyRendererSwitchCheck, false))
+                {
+                    CheckColdLegacyRendererSwitch(viewer);
+                    return;
+                }
+                if (SessionState.GetBool(RendererSwitchCheck, false))
+                {
+                    CheckRendererSwitch(viewer);
+                    return;
+                }
                 if (SessionState.GetBool(PanCheck, false))
                 {
                     CheckPan(viewer, native);

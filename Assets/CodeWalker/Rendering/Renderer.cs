@@ -2249,7 +2249,7 @@ namespace CodeWalker.Rendering
             }
         }
 
-        private bool RenderWorldYmapIsVisible(YmapFile ymap)
+        public bool RenderWorldYmapIsVisible(YmapFile ymap)
         {
             if (!ShowScriptedYmaps)
             {
