@@ -187,10 +187,8 @@ namespace CodeWalker.Rendering
                     if ((pose != null) && (pose.Items != null)) //seems to be the default pose
                     {
                         var posebonecount = pose.Items.Length;
-                        if ((modeltransforms == null))// || (modeltransforms.Length != posebonecount))
-                        {
-                            modeltransforms = new Matrix[posebonecount];
-                        }
+                        modeltransforms = modeltransforms == null
+                            ? new Matrix[posebonecount] : (Matrix[])modeltransforms.Clone();
                         var modelbonecount = modeltransforms.Length;
                         var maxbonecount = Math.Min(posebonecount, modelbonecount);
                         for (int i = 0; i < maxbonecount; i++)
@@ -269,7 +267,7 @@ namespace CodeWalker.Rendering
 
                     int boneidx = model.BoneIndex;
 
-                    Matrix trans = (boneidx < modeltransforms.Length) ? modeltransforms[boneidx] : Matrix.Identity;
+                    Matrix trans = (modeltransforms != null && boneidx < modeltransforms.Length) ? modeltransforms[boneidx] : Matrix.Identity;
                     Bone bone = (hasbones && (boneidx < bones.Length)) ? bones[boneidx] : null;
 
                     if (mi < HDModels.Length) //populate bone links map for hd models

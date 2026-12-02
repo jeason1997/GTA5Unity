@@ -11,6 +11,7 @@ public sealed partial class CodeWalkerWorldView
     {
         public Mesh Mesh;
         public DrawableGeometry[] Geometries;
+        public CodeWalker.Rendering.RenderableGeometry[] RestSurfaces;
         public bool[] Lines;
         public bool[] SkinSurfaces;
         public readonly Dictionary<uint, (CodeWalker.Rendering.Renderable Pose, CodeWalker.Rendering.RenderableGeometry[] Surfaces)> Animations = new();
@@ -37,6 +38,9 @@ public sealed partial class CodeWalkerWorldView
     }
 
     private readonly Dictionary<DrawableBase, UnityMeshEntry> unityMeshes = new();
+#if UNITY_EDITOR
+    private bool unitySkipCableShadows;
+#endif
     private readonly List<DrawableBase> expiredUnityMeshes = new();
     private UnityEngine.Camera unityCamera;
     private CommandBuffer unityWorldCommands;
@@ -298,7 +302,7 @@ public sealed partial class CodeWalkerWorldView
     }
 
     private bool SubmitUnityDrawable(DrawableBase drawable, Archetype archetype, Matrix4x4 matrix,
-        int instanceCount = 0, uint tintIndex = 0, bool castShadow = true)
+        int instanceCount = 0, uint tintIndex = 0, bool castShadow = true, bool fragmentPartPositioned = false)
     {
         var entry = GetUnityMeshEntry(drawable);
         if (entry?.Mesh == null) return false;
@@ -327,6 +331,8 @@ public sealed partial class CodeWalkerWorldView
             bool deferSurface = transparent || waterSurface;
             var properties = deferSurface ? GetDeferredProperties() : unitySurfaceProperties;
             properties.Clear();
+            bool cable = entry.Lines[surface];
+            if (cable) properties.SetFloat("_WorldCable", texture != null ? 2 : 1);
             if (entry.DistanceMaps[surface]) properties.SetFloat("_WorldDistanceMap", 1);
             if (treeBillboard)
             {
@@ -335,7 +341,8 @@ public sealed partial class CodeWalkerWorldView
             }
             var surfaceMatrix = matrix;
             var animated = animatedSurfaces?[surface];
-            if (animated?.Owner is { IsSkinMesh: false } model)
+            var posed = animated ?? entry.RestSurfaces?[surface];
+            if (!fragmentPartPositioned && posed?.Owner is { IsSkinMesh: false } model)
             {
                 var pose = model.Owner;
                 var bones = pose.Skeleton?.Bones?.Items;
@@ -345,8 +352,8 @@ public sealed partial class CodeWalkerWorldView
                 else if (model.UseTransform)
                     surfaceMatrix *= ToUnityModelMatrix(model.Transform);
             }
-            if (entry.SkinSurfaces[surface] && animated != null)
-                SetUnitySkinPose(properties, animated);
+            if (entry.SkinSurfaces[surface] && posed != null)
+                SetUnitySkinPose(properties, posed);
             if (animated?.globalAnimUVEnable == true)
             {
                 properties.SetFloat("_WorldAnimUvEnabled", 1);
@@ -425,7 +432,11 @@ public sealed partial class CodeWalkerWorldView
             {
                 unityWorldCommands.DrawMesh(entry.Mesh, surfaceMatrix, unityWorldMaterial, surface,
                     entry.Cutout[surface] ? 15 : 0, properties);
-                if (castShadow && !entry.Lines[surface] && !treeBillboard) SubmitUnityShadow(entry.Mesh, surfaceMatrix, surface);
+                bool submitShadow = castShadow && !treeBillboard;
+#if UNITY_EDITOR
+                submitShadow &= !cable || !unitySkipCableShadows;
+#endif
+                if (submitShadow) SubmitUnityShadow(entry.Mesh, surfaceMatrix, surface);
             }
             UnityWorldDrawCount++;
             if (treeBillboard) UnityTreeLodDrawCount++;
@@ -445,20 +456,25 @@ public sealed partial class CodeWalkerWorldView
             pose.Init(drawable);
             pose.Skeleton = pose.Skeleton?.Clone();
             clips.ClipMap.TryGetValue(hash, out pose.ClipMapEntry);
-            var byGeometry = new Dictionary<DrawableGeometry, CodeWalker.Rendering.RenderableGeometry>();
-            foreach (var model in pose.AllModels)
-            foreach (var geometry in model.Geometries)
-            {
-                if (geometry.globalAnimUVEnable)
+            var surfaces = MatchUnityPoseSurfaces(pose, entry.Geometries);
+            foreach (var geometry in surfaces)
+                if (geometry?.globalAnimUVEnable == true)
                     clips.ClipMap.TryGetValue(hash + geometry.DrawableGeom.ShaderID + 1u, out geometry.ClipMapEntryUV);
-                byGeometry[geometry.DrawableGeom] = geometry;
-            }
-            var surfaces = Array.ConvertAll(entry.Geometries, geometry => byGeometry.GetValueOrDefault(geometry));
             animation = (pose, surfaces);
             entry.Animations.Add(hash, animation);
         }
         animation.Pose.UpdateAnims(rendererWorld.CurrentAnimationTime);
         return animation.Surfaces;
+    }
+
+    private static CodeWalker.Rendering.RenderableGeometry[] MatchUnityPoseSurfaces(
+        CodeWalker.Rendering.Renderable pose, DrawableGeometry[] surfaces)
+    {
+        var byGeometry = new Dictionary<DrawableGeometry, CodeWalker.Rendering.RenderableGeometry>();
+        foreach (var model in pose.AllModels)
+        foreach (var geometry in model.Geometries)
+            byGeometry[geometry.DrawableGeom] = geometry;
+        return Array.ConvertAll(surfaces, geometry => byGeometry.GetValueOrDefault(geometry));
     }
 
     private static Matrix4x4 ToUnityModelMatrix(SharpDX.Matrix m) => new Matrix4x4(
@@ -923,8 +939,9 @@ public sealed partial class CodeWalkerWorldView
                 skinSurfaces.Add(hasSkin);
                 geometries.Add(geometry);
                 proxies.Add((model.RenderMaskFlags & 1) == 0);
-                var distanceMap = FindMaterialTexture(geometry, ShaderParamNames.distanceMapSampler);
-                var materialColour = distanceMap ?? FindDiffuse(geometry);
+                var distanceMap = lineList ? null : FindMaterialTexture(geometry, ShaderParamNames.distanceMapSampler);
+                var materialColour = lineList ? FindMaterialTexture(geometry, ShaderParamNames.DiffuseSampler)
+                    : distanceMap ?? FindDiffuse(geometry);
                 if (materialColour == null && shaderFile is 1077877097 or 1471966282 or 3053856997 or 3066724854)
                     materialColour = FindMaterialTexture(geometry, ShaderParamNames.FoamSampler);
                 diffuse.Add(materialColour);
@@ -987,7 +1004,16 @@ public sealed partial class CodeWalkerWorldView
         mesh.SetNormals(normals);
         mesh.SetTangents(tangents);
         mesh.UploadMeshData(true);
-        return new UnityMeshEntry { Mesh = mesh, Geometries = geometries.ToArray(), Lines = lines.ToArray(), SkinSurfaces = skinSurfaces.ToArray(),
+        var sourceSurfaces = geometries.ToArray();
+        CodeWalker.Rendering.RenderableGeometry[] restSurfaces = null;
+        if (drawable.Skeleton != null)
+        {
+            // Rigid submodels can be attached to bones even if the archetype has no animation clip.
+            var restPose = new CodeWalker.Rendering.Renderable();
+            restPose.Init(drawable);
+            restSurfaces = MatchUnityPoseSurfaces(restPose, sourceSurfaces);
+        }
+        return new UnityMeshEntry { Mesh = mesh, Geometries = sourceSurfaces, RestSurfaces = restSurfaces, Lines = lines.ToArray(), SkinSurfaces = skinSurfaces.ToArray(),
             Diffuse = diffuse.ToArray(), DistanceMaps = distanceMaps.ToArray(), Cutout = cutout.ToArray(), WindGrass = windGrass,
             TreeNormals = treeNormals.ToArray(), TreeParameters = treeParameters.ToArray(),
             WindDeformation = windDeformation.ToArray(),

@@ -37,6 +37,7 @@ Shader "Hidden/CodeWalker/UnityWorld"
             sampler2D _WorldNormalMap;
             sampler2D _WorldSpecularMap;
             float _WorldSpecularEnabled;
+            float _WorldCable;
             float4 _WorldMaterialResponse;
             float3 _WorldSpecularMask, _CodeWalkerWorldEye;
             int _CodeWalkerLocalLightCount;
@@ -317,6 +318,18 @@ Shader "Hidden/CodeWalker/UnityWorld"
 
             float4 Frag(Output input) : SV_Target
             {
+                if (_WorldCable > 0.5)
+                {
+                    // CablePS uses a 0.2 diffuse fallback and has no specular or alpha cutout.
+                    float3 albedo = _WorldCable > 1.5 ? tex2D(_MainTex, input.uv).rgb : 0.2;
+                    float3 normal = normalize(input.normal);
+                    float hemisphere = saturate(normal.y * 0.5 + 0.5);
+                    float direct = saturate(dot(normal, normalize(_SunDirection))) * GetWorldShadow(input.world, normal);
+                    float3 light = _AmbientLight + _SunColour * direct
+                        + lerp(_AmbientNaturalUp, _AmbientNaturalDown, hemisphere) * input.vertexLighting.x
+                        + lerp(_AmbientArtificialUp, _AmbientArtificialDown, hemisphere) * saturate(input.vertexLighting.y);
+                    return float4(albedo * light, 1);
+                }
                 float2 uvDx = ddx(input.uv);
                 float2 uvDy = ddy(input.uv);
                 float2 texels = _MainTex_TexelSize.zw;
@@ -680,7 +693,7 @@ Shader "Hidden/CodeWalker/UnityWorld"
             }
             float4 FragShadow(ShadowOutput input) : SV_Target
             {
-                if (_Cutout > 0.5)
+                if (_Cutout > 0.5 && _WorldCable < 0.5)
                 {
                     float4 texel = tex2D(_MainTex, input.uv);
                     float alpha = _WorldDistanceMap > 0.5 ? dot(texel.rgb, float3(1, 1, 1)) - 1 : texel.a;

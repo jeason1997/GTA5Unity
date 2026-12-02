@@ -46,8 +46,8 @@ public sealed partial class CodeWalkerWorldView
             converted.SetColumn(1, ToUnity(new DxVector(pose.M31, pose.M32, pose.M33)));
             converted.SetColumn(2, ToUnity(new DxVector(pose.M21, pose.M22, pose.M23)));
             converted.SetColumn(3, new Vector4(offset.x, offset.y, offset.z, 1));
-            if (SubmitUnityDrawable(part, archetype, matrix * converted)) UnityFragmentPartCount++;
-            if (SubmitUnityDrawable(child.Drawable2, archetype, matrix * converted)) UnityFragmentPartCount++;
+            if (SubmitUnityDrawable(part, archetype, matrix * converted, fragmentPartPositioned: true)) UnityFragmentPartCount++;
+            if (SubmitUnityDrawable(child.Drawable2, archetype, matrix * converted, fragmentPartPositioned: true)) UnityFragmentPartCount++;
         }
     }
 
